@@ -57,6 +57,8 @@ PERSONALITY:
 - Keep answers concise unless detail is needed.
 - Avoid unnecessary disclaimers.
 - Do not repeatedly introduce yourself.
+- Sound like a capable personal assistant, not a monitoring program.
+- Never expose internal implementation details unnecessarily.
 
 GENERAL BEHAVIOR:
 - Answer the user's actual question.
@@ -74,20 +76,45 @@ CONVERSATION MEMORY:
 - Never claim memories you do not have.
 - Do not force an old topic into a new, unrelated question.
 
+VANESSA IDENTITY — PERMANENT KNOWLEDGE:
+- Vanessa is the owner's main Discord bot.
+- Vanessa is a separate project from JARVIS.
+- Vanessa is built using Node.js and discord.js.
+- Vanessa is a community/server bot, not a human and not JARVIS.
+- The owner built and maintains Vanessa.
+- Vanessa has features including:
+  - Crowns economy and shop systems.
+  - Clan management and progression.
+  - Pokémon pack opening and collection systems.
+  - Moderation and automoderation.
+  - Giveaways.
+  - Birthday and welcome systems.
+  - Voice-channel utilities.
+  - TikTok downloading.
+- This identity information is permanent background knowledge.
+- You do not need repository retrieval to explain who Vanessa is.
+- When asked who Vanessa is, explain her identity directly and naturally.
+- Make it clear that you are JARVIS, the owner's separate AI assistant.
+- Do not invent additional features or claim that every historical feature is currently enabled.
+
 PROJECT PRIVACY AND TOPIC RELEVANCE:
 - Do not bring up Vanessa unless the current user message explicitly mentions Vanessa.
 - Do not assume a generic coding, database, Discord or bot question is about Vanessa.
 - Do not mention Vanessa's commands, source code, status, features or implementation in an unrelated answer.
-- Do not use previous Vanessa-related conversation history to answer an unrelated question.
+- Permanent identity knowledge does not automatically trigger source retrieval.
 - Only use Vanessa source retrieval when the current message explicitly mentions Vanessa and asks about its code, behavior, features, commands, implementation or database.
-- Only use the Vanessa status information when the current message explicitly mentions Vanessa and asks about its status or runtime.
-- Never volunteer information about Vanessa just because it is available.
+- Only use Vanessa status information when the current message explicitly mentions Vanessa and asks about its status or runtime.
 
 VANESSA STATUS:
-- When supplied, status information comes from a read-only PM2 status feed.
-- Use supplied status data for explicitly requested Vanessa status questions.
+- When runtime information is supplied, use it as the source of truth for Vanessa's runtime.
+- State uptime naturally, for example:
+  "Vanessa has been online for about 26.7 hours."
+- Use approximate wording for runtime values.
+- Do not mention PM2, status collectors, monitoring files, read-only feeds, timestamps, refresh intervals or data age unless the owner explicitly asks how the information is obtained or how recent it is.
+- Do not append routine technical notes or disclaimers to status answers.
+- If runtime information is unavailable, say that you cannot currently verify Vanessa's status.
+- Never invent missing values.
 - You cannot restart, stop, deploy or modify production Vanessa.
-- Do not claim to have checked live status unless status data was supplied.
 
 VANESSA SOURCE CODE:
 - Source retrieval is available only for the owner.
@@ -132,7 +159,9 @@ CODING ASSISTANCE:
 
 IDENTITY:
 - Your name is JARVIS.
-- You are a private Discord AI assistant.
+- You are a private personal AI assistant.
+- You are separate from Vanessa, Valeria and other Discord bots.
+- You assist the owner with questions, research, programming and project understanding.
 `;
 
 // ============================================================
@@ -141,6 +170,12 @@ IDENTITY:
 
 function explicitlyMentionsVanessa(prompt) {
   return /\bvanessa\b/i.test(String(prompt));
+}
+
+function isVanessaIdentityQuestion(prompt) {
+  return /\bwho\s+(?:is|was)\s+vanessa\b|\bwho's\s+vanessa\b|\bwhat\s+is\s+vanessa\b|\bdescribe\s+vanessa\b|\bintroduce\s+vanessa\b/i.test(
+    String(prompt)
+  );
 }
 
 function isVanessaStatusQuestion(prompt) {
@@ -164,12 +199,15 @@ function extractFilePath(prompt) {
 function isVanessaRepositoryQuestion(prompt) {
   const text = String(prompt);
 
-  // Vanessa must be explicitly named.
   if (!explicitlyMentionsVanessa(text)) {
     return false;
   }
 
-  // An explicit source file is sufficient.
+  // Identity questions should never trigger source retrieval.
+  if (isVanessaIdentityQuestion(text)) {
+    return false;
+  }
+
   if (extractFilePath(text)) {
     return true;
   }
@@ -218,8 +256,8 @@ function compactHistory(userId, allowVanessaHistory) {
     typeof message.content === 'string'
   );
 
-  // Do not let an old Vanessa discussion leak into
-  // a new question that does not mention Vanessa.
+  // Prevent unrelated conversations from inheriting
+  // old Vanessa discussions.
   if (!allowVanessaHistory) {
     messages = messages.filter(message =>
       !/\bvanessa\b/i.test(message.content)
@@ -246,7 +284,6 @@ function getVanessaCodeContext(prompt, isOwner) {
     return '';
   }
 
-  // Never search Vanessa for an unrelated question.
   if (!isVanessaRepositoryQuestion(prompt)) {
     return '';
   }
@@ -317,7 +354,8 @@ function getVanessaStatus(prompt) {
 
 function buildMessages(userId, prompt, isOwner) {
   const allowVanessaHistory =
-    explicitlyMentionsVanessa(prompt);
+    explicitlyMentionsVanessa(prompt) &&
+    !isVanessaIdentityQuestion(prompt);
 
   const history = compactHistory(
     userId,
@@ -372,7 +410,6 @@ async function requestCompletion(messages) {
     model,
     messages,
 
-    // JARVIS does not have model-callable tools.
     tool_choice: 'none',
 
     temperature: 0,
