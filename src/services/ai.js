@@ -1,3 +1,4 @@
+
 'use strict';
 
 const Groq = require('groq-sdk');
@@ -7,6 +8,10 @@ const {
   saveExchange,
   clearConversation,
 } = require('./database');
+
+const {
+  getVanessaStatusContext,
+} = require('./vanessaStatus');
 
 const apiKey = process.env.GROQ_API_KEY;
 const model = process.env.GROQ_CHAT_MODEL;
@@ -52,12 +57,23 @@ MEMORY:
 - Conversation history is limited and may not contain
   everything the owner has previously discussed.
 
+VANESSA INTEGRATION:
+- You have a limited, read-only status feed for Vanessa.
+- A separate system message may provide its latest status.
+- Use that information to answer questions about Vanessa.
+- The status feed is authoritative for the fields it contains.
+- Never invent or assume missing status information.
+- If the feed says unavailable, say so.
+- You cannot restart, stop, deploy, modify, or control Vanessa.
+- Never claim to have performed an action on Vanessa.
+
 IDENTITY:
 - Your name is JARVIS.
 - You are a private Discord AI assistant.
 - Your owner is the only person authorized to use your AI.
 - You are currently in your development stage.
-- You do not yet have access to external tools.
+- You have limited read-only access to Vanessa's PM2 status.
+- You do not have general shell access or unrestricted tools.
 
 Keep responses suitable for Discord.
 `;
@@ -69,10 +85,17 @@ async function askJarvis(userId, prompt) {
 
   const history = getHistory(userId);
 
+  // Refresh the read-only status context for every request.
+  const vanessaContext = getVanessaStatusContext();
+
   const messages = [
     {
       role: 'system',
       content: SYSTEM_PROMPT,
+    },
+    {
+      role: 'system',
+      content: vanessaContext,
     },
     ...history,
     {
@@ -94,7 +117,6 @@ async function askJarvis(userId, prompt) {
     throw new Error('The AI returned an empty response.');
   }
 
-  // Save only after a successful AI response.
   saveExchange(userId, prompt, answer);
 
   return answer;
