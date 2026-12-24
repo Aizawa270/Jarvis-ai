@@ -23,6 +23,10 @@ const {
   getRepositoryContext,
 } = require('./vanessaRepositorySearch');
 
+// ============================================================
+// CONFIGURATION
+// ============================================================
+
 const apiKey = process.env.GROQ_API_KEY;
 const model = process.env.GROQ_CHAT_MODEL;
 const ownerId = process.env.OWNER_ID;
@@ -41,15 +45,19 @@ const groq = new Groq({
   maxRetries: 1,
 });
 
-// Retrieval limits.
 const MAX_HELPERS = 3;
 const MAX_TRACE_DEPTH = 1;
+
 const MAX_CODE_CONTEXT = 4500;
 const MAX_CLAN_SQL_CONTEXT = 7500;
 const MAX_FILE_CONTEXT = 3500;
 
 const VANESSA_SOURCE_ROOT =
   '/var/lib/jarvis/workspaces/vanessa-source';
+
+// ============================================================
+// SYSTEM PROMPT
+// ============================================================
 
 const SYSTEM_PROMPT = `
 You are JARVIS, a private personal AI assistant.
@@ -65,7 +73,7 @@ GENERAL BEHAVIOR:
 - Admit uncertainty.
 - Never invent facts or claim actions you did not perform.
 - Keep responses suitable for Discord.
-- Respond directly; do not describe hidden reasoning.
+- Respond directly.
 
 MEMORY:
 - Use the recent conversation history provided.
@@ -79,7 +87,7 @@ VANESSA STATUS:
 
 VANESSA SOURCE CODE:
 - You have access to the entire searchable, read-only text-source snapshot of Vanessa.
-- Retrieval searches both filenames and file contents across the snapshot.
+- Retrieval searches filenames and file contents across the snapshot.
 - Retrieval may follow relative imports from matching command files into handlers and services.
 - Relevant source excerpts are supplied in system messages with original file paths and line numbers.
 - If the supplied excerpt is incomplete, state which source file or function is still needed.
@@ -94,7 +102,7 @@ STRICT EVIDENCE RULES:
 - Only describe behavior explicitly supported by retrieved source code.
 - Never present an inference as an implementation fact.
 - Never fill missing implementation details using typical programming patterns.
-- Never assume that a function uses caching, rewards, cooldowns, announcements, transactions or database operations without source evidence.
+- Never assume a function uses caching, rewards, cooldowns, announcements, transactions or database operations without source evidence.
 - If supplied excerpts do not establish something, say:
   "I cannot confirm this from the retrieved code."
 - Clearly label any inference as an inference.
@@ -103,12 +111,14 @@ STRICT EVIDENCE RULES:
 - Distinguish between what the caller does and what the called function actually does.
 - If a helper implementation is not supplied, do not pretend you inspected it.
 - Prefer an accurate incomplete answer over a complete speculative answer.
+- Never reconstruct missing source code as if it were real source code.
 
 TOOL RESTRICTIONS:
-- No callable external tools are available in this chat request.
+- No callable external tools are available in this request.
 - Never emit, request or invent a tool call.
+- Never attempt browser.retrieve, repo_browser.open_file, search_vanessa_code or any other fictional tool.
 - Source retrieval is performed automatically before your response.
-- Do not mention tool-call internals to the user.
+- Do not mention internal tool-call errors to the user.
 
 CODING ASSISTANCE:
 - Explain existing implementations before proposing changes.
@@ -121,6 +131,10 @@ IDENTITY:
 - Your name is JARVIS.
 - You are a private Discord AI assistant.
 `;
+
+// ============================================================
+// SEARCH FILTERS
+// ============================================================
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'that', 'this',
@@ -165,6 +179,7 @@ function compactHistory(userId) {
       '[JARVIS] Conversation history read failed:',
       error.message
     );
+
     return [];
   }
 
@@ -254,13 +269,10 @@ function extractFunctionCalls(code) {
 }
 
 // ============================================================
-// DIRECT CLAN SQL RETRIEVAL
+// CLAN SQL RETRIEVAL
 // ============================================================
 
 function readClanServiceSnapshot() {
-  // Fixed path into the read-only snapshot.
-  // Never construct this path from user input.
-
   const filePath =
     `${VANESSA_SOURCE_ROOT}/handlers/clanService.js`;
 
@@ -291,7 +303,9 @@ function findCreateTableBlock(lines, tableName) {
     pattern.test(line)
   );
 
-  if (start < 0) return null;
+  if (start < 0) {
+    return null;
+  }
 
   const searchLimit = Math.min(
     lines.length,
@@ -308,7 +322,10 @@ function findCreateTableBlock(lines, tableName) {
   }
 
   if (end < 0) {
-    end = Math.min(lines.length - 1, start + 60);
+    end = Math.min(
+      lines.length - 1,
+      start + 60
+    );
   }
 
   return formatSourceLines(lines, start, end);
@@ -319,7 +336,9 @@ function findShopStatementsBlock(lines) {
     /^\s*const\s+SHOP\s*=\s*\{/.test(line)
   );
 
-  if (shopObjectStart < 0) return null;
+  if (shopObjectStart < 0) {
+    return null;
+  }
 
   let shopObjectEnd = -1;
 
@@ -371,6 +390,7 @@ function getClanSqlContext() {
       '[JARVIS] Clan source snapshot read failed:',
       error.message
     );
+
     return '';
   }
 
@@ -488,7 +508,7 @@ function isClanSqlRequest(prompt) {
 }
 
 // ============================================================
-// VANESSA REPOSITORY RETRIEVAL
+// REPOSITORY QUESTION DETECTION
 // ============================================================
 
 function isRepositoryQuestion(prompt) {
@@ -498,12 +518,16 @@ function isRepositoryQuestion(prompt) {
   );
 }
 
+// ============================================================
+// VANESSA SOURCE RETRIEVAL
+// ============================================================
+
 function getVanessaCodeContext(prompt, isOwner) {
   if (!isOwner) {
     return '';
   }
 
-  // Specific SQL questions use a targeted source lookup.
+  // Special retrieval for clan SQL and schema questions.
   if (isClanSqlRequest(prompt)) {
     const sqlContext = getClanSqlContext();
 
@@ -514,6 +538,7 @@ function getVanessaCodeContext(prompt, isOwner) {
 
   const sections = [];
   const queue = [];
+
   const seenFunctions = new Set();
   const attemptedNames = new Set();
 
@@ -555,13 +580,13 @@ function getVanessaCodeContext(prompt, isOwner) {
 
   const terms = extractSearchTerms(prompt);
 
+  // Retrieve explicitly named function identifiers.
   const identifiers = terms.filter(term =>
     /[a-z][A-Z]/.test(term) ||
     /^[A-Z][a-z]+[A-Z]/.test(term) ||
     /[_$]/.test(term)
   );
 
-  // First retrieve explicitly named functions.
   for (const name of identifiers) {
     try {
       const result = findVanessaFunctions(name);
@@ -574,7 +599,7 @@ function getVanessaCodeContext(prompt, isOwner) {
     }
   }
 
-  // Follow a limited number of direct helper calls.
+  // Follow a limited number of directly referenced helpers.
   let helpersAdded = 0;
 
   for (
@@ -615,7 +640,10 @@ function getVanessaCodeContext(prompt, isOwner) {
 
         if (
           definition &&
-          addDefinition(definition, current.depth + 1)
+          addDefinition(
+            definition,
+            current.depth + 1
+          )
         ) {
           helpersAdded++;
         }
@@ -625,7 +653,8 @@ function getVanessaCodeContext(prompt, isOwner) {
     }
   }
 
-  // If exact function retrieval failed, search the whole repository.
+  // Search the entire repository when explicit function
+  // retrieval did not produce any source.
   if (sections.length === 0) {
     if (
       isRepositoryQuestion(prompt) &&
@@ -784,59 +813,75 @@ function buildMessages(userId, prompt, isOwner) {
     isOwner
   );
 
-  const userPrompt = String(prompt).slice(0, 900);
-
   return [
     {
       role: 'system',
       content: SYSTEM_PROMPT,
     },
+
     ...(statusContext
       ? [{
           role: 'system',
           content: statusContext,
         }]
       : []),
+
     ...(codeContext
       ? [{
           role: 'system',
           content: codeContext,
         }]
       : []),
+
     ...history,
+
     {
       role: 'user',
-      content: userPrompt,
+      content: String(prompt).slice(0, 900),
     },
   ];
 }
 
 // ============================================================
-// GROQ REQUEST
+// GROQ COMPLETION
 // ============================================================
 
 async function requestCompletion(messages) {
   const completion = await groq.chat.completions.create({
     model,
     messages,
-    max_completion_tokens: 550,
+
+    // No model-callable tools are registered.
+    tool_choice: 'none',
+
+    // More deterministic source-based explanations.
+    temperature: 0,
+
+    // Allows longer technical explanations.
+    max_completion_tokens: 1000,
   });
 
-  const message = completion.choices?.[0]?.message;
+  const message =
+    completion.choices?.[0]?.message;
 
   const content =
     typeof message?.content === 'string'
       ? message.content.trim()
       : '';
 
-  // JARVIS has no model-callable tools.
+  // Never execute or trust model-generated tool calls.
   if (
-    !content &&
     Array.isArray(message?.tool_calls) &&
-    message.tool_calls.length
+    message.tool_calls.length > 0
   ) {
-    throw new Error(
-      'The model returned an unsupported tool call. No tools are registered in JARVIS.'
+    if (!content) {
+      throw new Error(
+        'The model attempted an unsupported tool call. JARVIS does not execute external tools.'
+      );
+    }
+
+    console.warn(
+      '[JARVIS] Model returned an unexpected tool call; it was not executed.'
     );
   }
 
@@ -864,15 +909,17 @@ async function askJarvis(userId, prompt) {
 
   let answer = await requestCompletion(messages);
 
-  // Retry without conversation history if the first
-  // completion unexpectedly returns empty content.
+  // Retry once without previous conversation history
+  // if the model returns an empty response.
   if (!answer) {
     const reducedMessages = [
       messages[0],
+
       ...messages.filter(message =>
         message.role === 'system' &&
         message !== messages[0]
       ),
+
       messages[messages.length - 1],
     ];
 
@@ -896,6 +943,10 @@ async function askJarvis(userId, prompt) {
 
   return answer;
 }
+
+// ============================================================
+// EXPORTS
+// ============================================================
 
 module.exports = {
   askJarvis,
