@@ -158,6 +158,7 @@ async function synthesizeSpeech(text) {
       body: JSON.stringify({
         model: MODEL,
         voice: VOICE,
+        language: 'en',
         text,
       }),
     }
