@@ -8,6 +8,8 @@ const MODEL = process.env.TTS_MODEL || 'kokoro';
 const VOICE = process.env.TTS_VOICE || 'am_adam';
 
 const MAX_CHARACTERS = 500;
+const MAX_AUDIO_BYTES = 12 * 1024 * 1024;
+
 const POLL_INTERVAL_MS = 1500;
 const MAX_WAIT_MS = 90000;
 
@@ -29,7 +31,7 @@ async function requestJson(url, options = {}) {
     data = JSON.parse(raw);
   } catch {
     throw new Error(
-      `TTS.ai returned an invalid response (${response.status}).`
+      `TTS.ai returned invalid JSON (HTTP ${response.status}).`
     );
   }
 
@@ -37,11 +39,94 @@ async function requestJson(url, options = {}) {
     throw new Error(
       data.error ||
       data.message ||
-      `TTS.ai API error: ${response.status}`
+      `TTS.ai API error: HTTP ${response.status}`
     );
   }
 
   return data;
+}
+
+function validateAudioUrl(value) {
+  let url;
+
+  try {
+    url = new URL(value);
+  } catch {
+    throw new Error('TTS.ai returned an invalid audio URL.');
+  }
+
+  if (url.protocol !== 'https:') {
+    throw new Error('TTS.ai audio URL must use HTTPS.');
+  }
+
+  if (url.username || url.password) {
+    throw new Error('TTS.ai returned an unsafe audio URL.');
+  }
+
+  if (url.port && url.port !== '443') {
+    throw new Error('TTS.ai returned an unexpected audio port.');
+  }
+
+  return url;
+}
+
+async function downloadAudio(audioUrl) {
+  const response = await fetch(audioUrl, {
+    signal: AbortSignal.timeout(30000),
+    redirect: 'error',
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Audio download failed: HTTP ${response.status}`
+    );
+  }
+
+  const contentType =
+    response.headers.get('content-type') || '';
+
+  if (
+    !contentType.includes('audio/') &&
+    !contentType.includes('application/octet-stream')
+  ) {
+    throw new Error(
+      `Unexpected audio content type: ${contentType || 'unknown'}`
+    );
+  }
+
+  const declaredSize = Number(
+    response.headers.get('content-length') || 0
+  );
+
+  if (declaredSize > MAX_AUDIO_BYTES) {
+    throw new Error('Generated audio exceeds the 12 MB limit.');
+  }
+
+  const chunks = [];
+  let totalSize = 0;
+
+  if (!response.body) {
+    throw new Error('Audio response has no readable body.');
+  }
+
+  for await (const chunk of response.body) {
+    totalSize += chunk.length;
+
+    if (totalSize > MAX_AUDIO_BYTES) {
+      throw new Error('Generated audio exceeds the 12 MB limit.');
+    }
+
+    chunks.push(Buffer.from(chunk));
+  }
+
+  if (!totalSize) {
+    throw new Error('Generated audio is empty.');
+  }
+
+  return {
+    buffer: Buffer.concat(chunks),
+    contentType,
+  };
 }
 
 async function synthesizeSpeech(text) {
@@ -57,17 +142,17 @@ async function synthesizeSpeech(text) {
 
   if (text.length > MAX_CHARACTERS) {
     throw new Error(
-      `Text exceeds the ${MAX_CHARACTERS}-character test limit.`
+      `Text exceeds the ${MAX_CHARACTERS}-character limit.`
     );
   }
 
-  // Submit speech generation job.
+  // 1. Submit the generation request.
   const job = await requestJson(
     `${API_BASE}/v1/tts/`,
     {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${API_KEY}`,
+        Authorization: `Bearer ${API_KEY}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
@@ -82,9 +167,11 @@ async function synthesizeSpeech(text) {
     throw new Error('TTS.ai did not return a job UUID.');
   }
 
+  console.log('[TTS] Job submitted:', job.uuid);
+
+  // 2. Poll until generation completes.
   const startedAt = Date.now();
 
-  // Wait for generation.
   while (Date.now() - startedAt < MAX_WAIT_MS) {
     await sleep(POLL_INTERVAL_MS);
 
@@ -92,7 +179,7 @@ async function synthesizeSpeech(text) {
       `${API_BASE}/v1/speech/results/?uuid=${encodeURIComponent(job.uuid)}`,
       {
         headers: {
-          'Authorization': `Bearer ${API_KEY}`,
+          Authorization: `Bearer ${API_KEY}`,
         },
       }
     );
@@ -108,52 +195,25 @@ async function synthesizeSpeech(text) {
     }
 
     if (!result.result_url) {
-      throw new Error('TTS.ai completed without an audio URL.');
-    }
-
-    // Only download audio from the official TTS.ai host.
-    const audioUrl = new URL(result.result_url);
-
-    if (
-      audioUrl.protocol !== 'https:' ||
-      audioUrl.hostname !== 'api.tts.ai'
-    ) {
-      throw new Error('TTS.ai returned an unexpected audio URL.');
-    }
-
-    const audioResponse = await fetch(audioUrl, {
-      signal: AbortSignal.timeout(30000),
-      redirect: 'error',
-    });
-
-    if (!audioResponse.ok) {
       throw new Error(
-        `Audio download failed: ${audioResponse.status}`
+        'TTS.ai completed without returning an audio URL.'
       );
     }
 
-    const contentType =
-      audioResponse.headers.get('content-type') || '';
+    // 3. Validate and download the returned audio.
+    const audioUrl = validateAudioUrl(result.result_url);
 
-    if (
-      !contentType.includes('audio/') &&
-      !contentType.includes('application/octet-stream')
-    ) {
-      throw new Error('TTS.ai did not return an audio file.');
-    }
+    console.log('[TTS] Audio host:', audioUrl.hostname);
 
-    const audioBuffer = Buffer.from(
-      await audioResponse.arrayBuffer()
+    const audio = await downloadAudio(audioUrl);
+
+    console.log(
+      '[TTS] Audio downloaded:',
+      audio.buffer.length,
+      'bytes'
     );
 
-    if (!audioBuffer.length) {
-      throw new Error('The generated audio is empty.');
-    }
-
-    return {
-      buffer: audioBuffer,
-      contentType,
-    };
+    return audio;
   }
 
   throw new Error('Adam speech generation timed out.');
