@@ -1,3 +1,4 @@
+
 'use strict';
 
 require('dotenv').config();
@@ -35,6 +36,7 @@ const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.GuildVoiceStates,
   ],
 });
 
@@ -256,12 +258,13 @@ client.on(Events.MessageCreate, async (message) => {
   // MEMORY COMMAND: CLEAR CONVERSATION
   // ==========================================
 
-  if (command === 'clear conversation' ||
-      command === 'forget conversation' ||
-      command === 'reset conversation' ||
-      command === 'clear our chat' ||
-      command === 'forget our chat') {
-
+  if (
+    command === 'clear conversation' ||
+    command === 'forget conversation' ||
+    command === 'reset conversation' ||
+    command === 'clear our chat' ||
+    command === 'forget our chat'
+  ) {
     if (busyUsers.has(message.author.id)) {
       await message.reply({
         content: 'Please wait until I finish processing your previous request.',
