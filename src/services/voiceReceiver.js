@@ -10,6 +10,108 @@ const MAX_SPEECH_MS = 12000;
 const SILENCE_MS = 800;
 const MAX_WAV_BYTES = 2 * 1024 * 1024;
 
+const MIN_AUDIO_SECONDS = 0.35;
+const MIN_AUDIO_RMS = 120;
+const MAX_NO_SPEECH_PROBABILITY = 0.65;
+const MIN_AVERAGE_LOG_PROBABILITY = -1.0;
+const DUPLICATE_WINDOW_MS = 2000;
+
+function getWavStats(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 44) {
+    return null;
+  }
+
+  if (
+    buffer.toString('ascii', 0, 4) !== 'RIFF' ||
+    buffer.toString('ascii', 8, 12) !== 'WAVE'
+  ) {
+    return null;
+  }
+
+  let offset = 12;
+  let dataOffset = -1;
+  let dataSize = 0;
+  let byteRate = 32000;
+
+  while (offset + 8 <= buffer.length) {
+    const chunkName = buffer.toString('ascii', offset, offset + 4);
+    const chunkSize = buffer.readUInt32LE(offset + 4);
+    const chunkStart = offset + 8;
+
+    if (chunkName === 'fmt ' && chunkSize >= 16) {
+      byteRate = buffer.readUInt32LE(chunkStart + 8);
+    }
+
+    if (chunkName === 'data') {
+      dataOffset = chunkStart;
+      dataSize = Math.min(chunkSize, buffer.length - chunkStart);
+      break;
+    }
+
+    offset = chunkStart + chunkSize + (chunkSize % 2);
+  }
+
+  if (dataOffset < 0 || dataSize < 2 || byteRate <= 0) {
+    return null;
+  }
+
+  const duration = dataSize / byteRate;
+  const sampleCount = Math.floor(dataSize / 2);
+
+  if (sampleCount < 1) {
+    return null;
+  }
+
+  let sumSquares = 0;
+
+  for (let i = 0; i < sampleCount; i++) {
+    const sample = buffer.readInt16LE(dataOffset + i * 2);
+    sumSquares += sample * sample;
+  }
+
+  const rms = Math.sqrt(sumSquares / sampleCount);
+
+  return { duration, rms };
+}
+
+function isReliableTranscription(result) {
+  const segments = Array.isArray(result?.segments)
+    ? result.segments
+    : [];
+
+  if (segments.length === 0) {
+    return true;
+  }
+
+  const noSpeechValues = segments
+    .map(segment => Number(segment.no_speech_prob))
+    .filter(Number.isFinite);
+
+  if (
+    noSpeechValues.length > 0 &&
+    noSpeechValues.every(
+      value => value >= MAX_NO_SPEECH_PROBABILITY
+    )
+  ) {
+    return false;
+  }
+
+  const logProbValues = segments
+    .map(segment => Number(segment.avg_logprob))
+    .filter(Number.isFinite);
+
+  if (
+    logProbValues.length > 0 &&
+    logProbValues.every(
+      value => value < MIN_AVERAGE_LOG_PROBABILITY
+    )
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 function captureWav(opusStream, signal) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -92,13 +194,13 @@ function captureWav(opusStream, signal) {
     decoder.once('error', fail);
     ffmpeg.stdout.once('error', fail);
 
-    ffmpeg.stdin.on('error', (error) => {
+    ffmpeg.stdin.on('error', error => {
       if (error.code !== 'EPIPE') {
         fail(error);
       }
     });
 
-    ffmpeg.stderr.on('data', (chunk) => {
+    ffmpeg.stderr.on('data', chunk => {
       if (stderr.length < 3000) {
         stderr += chunk.toString('utf8').slice(
           0,
@@ -107,22 +209,20 @@ function captureWav(opusStream, signal) {
       }
     });
 
-    ffmpeg.stdout.on('data', (chunk) => {
+    ffmpeg.stdout.on('data', chunk => {
       if (settled) return;
 
       totalBytes += chunk.length;
 
       if (totalBytes > MAX_WAV_BYTES) {
-        fail(
-          new Error('The captured audio exceeded the size limit.')
-        );
+        fail(new Error('Captured audio exceeded the size limit.'));
         return;
       }
 
       chunks.push(chunk);
     });
 
-    ffmpeg.once('close', (code) => {
+    ffmpeg.once('close', code => {
       if (settled) return;
 
       settled = true;
@@ -131,21 +231,16 @@ function captureWav(opusStream, signal) {
       removeAbortListener();
 
       if (code !== 0) {
-        reject(
-          new Error(
-            `FFmpeg exited with code ${code}: ${stderr.trim()}`
-          )
-        );
+        reject(new Error(
+          `FFmpeg exited with code ${code}: ${stderr.trim()}`
+        ));
         return;
       }
 
       const wavBuffer = Buffer.concat(chunks);
 
       if (wavBuffer.length < 1000) {
-        const error = new Error(
-          'No usable speech audio was captured.'
-        );
-
+        const error = new Error('No usable speech audio was captured.');
         error.code = 'NO_AUDIO';
         reject(error);
         return;
@@ -169,7 +264,6 @@ function captureWav(opusStream, signal) {
     opusStream.pipe(decoder);
     decoder.pipe(ffmpeg.stdin);
 
-    // Limit each utterance to 12 seconds.
     maxTimer = setTimeout(() => {
       if (settled) return;
 
@@ -210,11 +304,11 @@ function startOwnerListening({
   }
 
   if (!process.env.GROQ_API_KEY) {
-    throw new Error('GROQ_API_KEY is missing from the environment.');
+    throw new Error('GROQ_API_KEY is missing.');
   }
 
   if (!process.env.GROQ_STT_MODEL) {
-    throw new Error('GROQ_STT_MODEL is missing from the environment.');
+    throw new Error('GROQ_STT_MODEL is missing.');
   }
 
   if (typeof File !== 'function') {
@@ -231,6 +325,9 @@ function startOwnerListening({
   let processing = false;
   let activeController = null;
   let activeOpusStream = null;
+
+  let lastTranscript = '';
+  let lastTranscriptTime = 0;
 
   function reportError(error) {
     if (
@@ -256,8 +353,6 @@ function startOwnerListening({
   async function processOwnerSpeech() {
     if (!active || processing) return;
 
-    // This lock covers capture and transcription only.
-    // It does NOT cover the AI response or TTS playback.
     processing = true;
 
     const controller = new AbortController();
@@ -280,32 +375,64 @@ function startOwnerListening({
         controller.signal
       );
 
-      if (!active || controller.signal.aborted) {
+      if (!active || controller.signal.aborted) return;
+
+      const audioStats = getWavStats(wavBuffer);
+
+      if (
+        !audioStats ||
+        audioStats.duration < MIN_AUDIO_SECONDS ||
+        audioStats.rms < MIN_AUDIO_RMS
+      ) {
+        console.log('[JARVIS] Ignored low-quality or very short audio.');
         return;
       }
 
       const file = new File(
         [wavBuffer],
         'jarvis-voice.wav',
-        {
-          type: 'audio/wav',
-        }
+        { type: 'audio/wav' }
       );
 
       const result = await groq.audio.transcriptions.create({
         file,
         model: process.env.GROQ_STT_MODEL,
-        response_format: 'json',
+        language: 'en',
+        prompt: 'Transcribe spoken English only. Do not translate. Do not invent words. If there is no clear English speech, return an empty transcript.',
+        response_format: 'verbose_json',
         temperature: 0,
       }, {
         signal: controller.signal,
       });
 
-      if (!active || controller.signal.aborted) {
+      if (!active || controller.signal.aborted) return;
+
+      if (!isReliableTranscription(result)) {
+        console.log('[JARVIS] Ignored an unreliable transcription.');
         return;
       }
 
-      transcript = String(result?.text || '').trim();
+      transcript = String(result?.text || '')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!transcript || !/[a-zA-Z]/.test(transcript)) {
+        return;
+      }
+
+      const normalized = transcript.toLowerCase();
+      const now = Date.now();
+
+      if (
+        normalized === lastTranscript &&
+        now - lastTranscriptTime < DUPLICATE_WINDOW_MS
+      ) {
+        console.log('[JARVIS] Ignored duplicate transcription.');
+        return;
+      }
+
+      lastTranscript = normalized;
+      lastTranscriptTime = now;
 
     } catch (error) {
       reportError(error);
@@ -319,8 +446,6 @@ function startOwnerListening({
       processing = false;
     }
 
-    // Deliver the transcript without holding the processing lock.
-    // This lets the receiver capture an interruption during playback.
     if (active && transcript) {
       Promise.resolve()
         .then(() => onTranscript(transcript))
@@ -329,12 +454,10 @@ function startOwnerListening({
   }
 
   function onSpeakingStart(speakingUserId) {
-    // Only the configured owner can trigger this listener.
     if (!active || speakingUserId !== ownerId) {
       return;
     }
 
-    // Stop current JARVIS audio immediately when the owner speaks.
     if (typeof onSpeechStart === 'function') {
       try {
         onSpeechStart();
@@ -343,17 +466,12 @@ function startOwnerListening({
       }
     }
 
-    if (processing) {
-      return;
-    }
+    if (processing) return;
 
     void processOwnerSpeech();
   }
 
-  connection.receiver.speaking.on(
-    'start',
-    onSpeakingStart
-  );
+  connection.receiver.speaking.on('start', onSpeakingStart);
 
   return {
     stop() {
@@ -361,19 +479,13 @@ function startOwnerListening({
 
       active = false;
 
-      connection.receiver.speaking.off(
-        'start',
-        onSpeakingStart
-      );
+      connection.receiver.speaking.off('start', onSpeakingStart);
 
       if (activeController) {
         activeController.abort();
       }
 
-      if (
-        activeOpusStream &&
-        !activeOpusStream.destroyed
-      ) {
+      if (activeOpusStream && !activeOpusStream.destroyed) {
         activeOpusStream.destroy();
       }
     },
