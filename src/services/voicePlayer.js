@@ -16,6 +16,24 @@ const {
 const MAX_AUDIO_BYTES = 12 * 1024 * 1024;
 const PLAYBACK_TIMEOUT_MS = 60000;
 
+// Tracks the current playback for each Discord voice connection.
+const activePlaybacks = new WeakMap();
+
+function stopPlayback(connection) {
+  if (!connection || typeof connection !== 'object') {
+    return false;
+  }
+
+  const playback = activePlaybacks.get(connection);
+
+  if (!playback) {
+    return false;
+  }
+
+  playback.stop();
+  return true;
+}
+
 async function playWav(connection, audioBuffer) {
   if (!connection) {
     throw new Error('A Discord voice connection is required.');
@@ -29,13 +47,16 @@ async function playWav(connection, audioBuffer) {
     throw new Error('Audio exceeds the 12 MB playback limit.');
   }
 
-  // Verify that the returned audio is a WAV file.
+  // Verify WAV headers.
   if (
     audioBuffer.toString('ascii', 0, 4) !== 'RIFF' ||
     audioBuffer.toString('ascii', 8, 12) !== 'WAVE'
   ) {
     throw new Error('The supplied audio is not a valid WAV file.');
   }
+
+  // Prevent overlapping playback on the same connection.
+  stopPlayback(connection);
 
   await entersState(
     connection,
@@ -48,6 +69,8 @@ async function playWav(connection, audioBuffer) {
     let started = false;
     let ffmpegClosed = false;
     let stderr = '';
+    let subscription = null;
+    let control = null;
 
     const ffmpeg = spawn('ffmpeg', [
       '-hide_banner',
@@ -69,8 +92,6 @@ async function playWav(connection, audioBuffer) {
         noSubscriber: NoSubscriberBehavior.Stop,
       },
     });
-
-    let subscription = null;
 
     const timeout = setTimeout(() => {
       finish(new Error('Discord audio playback timed out.'));
@@ -95,18 +116,39 @@ async function playWav(connection, audioBuffer) {
       }
     }
 
-    function finish(error = null) {
+    function finish(error = null, interrupted = false) {
       if (settled) return;
 
       settled = true;
+
+      if (
+        control &&
+        activePlaybacks.get(connection) === control
+      ) {
+        activePlaybacks.delete(connection);
+      }
+
       cleanup();
 
       if (error) {
         reject(error);
       } else {
-        resolve();
+        resolve(interrupted);
       }
     }
+
+    // Register the playback so the receiver can interrupt it.
+    control = {
+      stop() {
+        finish(null, true);
+      },
+
+      isPlaying() {
+        return started && !settled;
+      },
+    };
+
+    activePlaybacks.set(connection, control);
 
     ffmpeg.once('error', (error) => {
       finish(new Error(`FFmpeg error: ${error.message}`));
@@ -144,7 +186,9 @@ async function playWav(connection, audioBuffer) {
     });
 
     player.on('error', (error) => {
-      finish(new Error(`Discord audio player error: ${error.message}`));
+      finish(
+        new Error(`Discord audio player error: ${error.message}`)
+      );
     });
 
     player.on('stateChange', (oldState, newState) => {
@@ -173,12 +217,14 @@ async function playWav(connection, audioBuffer) {
       subscription = connection.subscribe(player);
 
       if (!subscription) {
-        throw new Error('Could not subscribe the audio player to Discord.');
+        throw new Error(
+          'Could not subscribe the audio player to Discord.'
+        );
       }
 
       player.play(resource);
 
-      // Audio is processed in memory. No WAV file is saved.
+      // Process audio in memory. No WAV file is saved.
       ffmpeg.stdin.end(audioBuffer);
 
     } catch (error) {
@@ -189,4 +235,5 @@ async function playWav(connection, audioBuffer) {
 
 module.exports = {
   playWav,
+  stopPlayback,
 };
