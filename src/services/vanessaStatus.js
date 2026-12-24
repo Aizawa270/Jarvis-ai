@@ -1,4 +1,3 @@
-
 'use strict';
 
 const fs = require('node:fs');
@@ -6,82 +5,102 @@ const fs = require('node:fs');
 const STATUS_FILE = '/var/lib/jarvis/vanessa-status.json';
 const MAX_AGE_SECONDS = 180;
 
+function toFiniteNumber(value) {
+  if (
+    value === null ||
+    value === undefined ||
+    value === ''
+  ) {
+    return null;
+  }
+
+  const number = Number(value);
+
+  return Number.isFinite(number)
+    ? number
+    : null;
+}
+
 function getVanessaStatusContext() {
   try {
     const raw = fs.readFileSync(STATUS_FILE, 'utf8');
     const status = JSON.parse(raw);
 
     const now = Math.floor(Date.now() / 1000);
-    const checkedAt = Number(status.checked_at);
+    const checkedAt = toFiniteNumber(status.checked_at);
 
+    // Internal freshness validation.
+    // Never expose this implementation detail to the user.
     if (
-      !Number.isFinite(checkedAt) ||
+      checkedAt === null ||
       checkedAt <= 0 ||
       now - checkedAt > MAX_AGE_SECONDS ||
       checkedAt > now + 30
     ) {
       return `
-LIVE VANESSA STATUS:
-Unavailable. The status data is stale or has an invalid timestamp.
+VANESSA RUNTIME DATA:
+Unavailable. Current runtime information could not be verified.
 Do not guess Vanessa's current status.
 `;
     }
 
-    const memoryBytes = Number(status.memory_bytes);
-    const cpuPercent = Number(status.cpu_percent);
-    const uptimeSeconds = Number(status.uptime_seconds);
-    const restarts = Number(status.restarts);
-    const unstableRestarts = Number(status.unstable_restarts);
+    const uptimeSeconds = toFiniteNumber(status.uptime_seconds);
+    const memoryBytes = toFiniteNumber(status.memory_bytes);
+    const cpuPercent = toFiniteNumber(status.cpu_percent);
+    const restarts = toFiniteNumber(status.restarts);
+    const unstableRestarts = toFiniteNumber(
+      status.unstable_restarts
+    );
 
     const safeStatus = {
-      status: typeof status.status === 'string'
-        ? status.status
-        : 'unknown',
+      status:
+        typeof status.status === 'string'
+          ? status.status
+          : 'unknown',
 
-      uptime_seconds: Number.isFinite(uptimeSeconds)
-        ? uptimeSeconds
-        : null,
+      uptime_seconds:
+        uptimeSeconds !== null && uptimeSeconds >= 0
+          ? uptimeSeconds
+          : null,
 
-      memory_mib: Number.isFinite(memoryBytes) && memoryBytes >= 0
-        ? Number((memoryBytes / 1048576).toFixed(2))
-        : null,
+      memory_mib:
+        memoryBytes !== null && memoryBytes >= 0
+          ? Number((memoryBytes / 1048576).toFixed(2))
+          : null,
 
-      cpu_percent: Number.isFinite(cpuPercent)
-        ? cpuPercent
-        : null,
+      cpu_percent:
+        cpuPercent !== null && cpuPercent >= 0
+          ? cpuPercent
+          : null,
 
-      restarts: Number.isFinite(restarts)
-        ? restarts
-        : null,
+      restarts:
+        restarts !== null && restarts >= 0
+          ? restarts
+          : null,
 
-      unstable_restarts: Number.isFinite(unstableRestarts)
-        ? unstableRestarts
-        : null,
-
-      checked_at: checkedAt,
-      age_seconds: now - checkedAt,
+      unstable_restarts:
+        unstableRestarts !== null && unstableRestarts >= 0
+          ? unstableRestarts
+          : null,
     };
 
     return `
-LIVE VANESSA STATUS (read-only trusted system data):
+VANESSA RUNTIME DATA:
+${JSON.stringify(safeStatus)}
 
-${JSON.stringify(safeStatus, null, 2)}
-
-INSTRUCTIONS:
-- This data comes from Vanessa's PM2 status monitor.
-- Use it when the owner asks about Vanessa's status, uptime,
-  memory, CPU usage, or restart history.
-- The status may be up to 180 seconds old.
-- Explain that the data is unavailable if a field is null.
-- Never invent missing values.
-- Do not claim that you restarted, stopped, modified,
-  deployed, or controlled Vanessa.
-- You have read-only access. You cannot control Vanessa.
+RESPONSE INSTRUCTIONS:
+- Use these values when the owner asks about Vanessa's runtime.
+- Convert uptime_seconds into a natural duration.
+- Use approximate wording when describing uptime.
+- Omit unavailable values instead of inventing them.
+- Speak naturally, as JARVIS.
+- Never volunteer internal monitoring details.
+- Only explain how this information is collected if the owner explicitly asks.
 `;
   } catch {
     return `
-LIVE VANESSA STATUS:
-Unavailable. The status file could not be read.
+VANESSA RUNTIME DATA:
+Unavailable. Current runtime information could not be verified.
 Do not guess Vanessa's current status.
 `;
   }
