@@ -1,3 +1,4 @@
+
 'use strict';
 
 const fs = require('node:fs');
@@ -17,87 +18,58 @@ const SKIP_DIRS = new Set([
 ]);
 
 const EXTENSIONS = new Set([
-  '.js',
-  '.cjs',
-  '.mjs',
-  '.json',
-  '.md',
-  '.sql',
-  '.py',
-  '.sh',
-  '.yml',
-  '.yaml',
-  '.txt',
-  '.ts',
+  '.js', '.cjs', '.mjs', '.json', '.md',
+  '.sql', '.py', '.sh', '.yml', '.yaml',
+  '.txt', '.ts',
 ]);
 
 const STOP_WORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'that', 'this',
-  'what', 'where', 'when', 'which', 'does', 'how',
-  'work', 'works', 'working', 'explain', 'tell', 'show',
-  'find', 'search', 'read', 'code', 'codebase', 'vanessa',
-  'file', 'files', 'function', 'functions', 'command',
-  'commands', 'cmd', 'please', 'about', 'into', 'there',
-  'their', 'have', 'using', 'could', 'would', 'should',
-  'can', 'you', 'your', 'me', 'my', 'want', 'need',
-  'make', 'give', 'look', 'check', 'help', 'implementation',
-  'exactly', 'after', 'before', 'happens', 'happen',
-  'include', 'every', 'actual', 'source', 'confirmed',
-  'behavior', 'details', 'trace', 'inside', 'its', 'are',
-  'continue', 'remaining', 'sections', 'section', 'repeat',
-  'entry', 'point', 'entrypoint', 'imports', 'import',
-  'called', 'specific', 'complete', 'explanation',
-  'relevant', 'related', 'separate', 'following', 'entire',
-  'beginning', 'ending', 'end', 'start', 'first', 'last',
-  'provide', 'retrieve', 'retrieved', 'supplied', 'provided',
-  'original', 'exact', 'line', 'lines', 'number', 'numbers',
-  'path', 'paths', 'below', 'above', 'based', 'code',
+  'the', 'and', 'for', 'with', 'from', 'that',
+  'this', 'what', 'where', 'when', 'which',
+  'does', 'how', 'work', 'works', 'working',
+  'explain', 'tell', 'show', 'find', 'search',
+  'read', 'code', 'codebase', 'vanessa', 'file',
+  'files', 'function', 'functions', 'please',
+  'about', 'into', 'there', 'their', 'have',
+  'using', 'could', 'would', 'should', 'can',
+  'you', 'your', 'me', 'my', 'want', 'need',
+  'make', 'give', 'look', 'check', 'help',
+  'exactly', 'after', 'before', 'happens',
+  'happen', 'include', 'every', 'actual',
+  'source', 'confirmed', 'behavior', 'details',
+  'inside', 'are', 'its', 'all', 'doesnt',
+  'please', 'explain', 'implemented',
 ]);
 
-const MAX_FILES = 700;
-const MAX_FILE_BYTES = 300 * 1024;
-const MAX_CONTEXT = 5200;
-const MAX_PRIMARY_FILES = 3;
-const MAX_RELATED_FILES = 2;
+const RESERVED_METHODS = new Set([
+  'if', 'for', 'while', 'switch', 'catch',
+  'function', 'return', 'throw', 'try',
+  'finally', 'else', 'do', 'with',
+]);
 
-const TERM_ALIASES = {
+const MAX_FILES = 900;
+const MAX_FILE_BYTES = 300 * 1024;
+const MAX_CONTEXT = 4500;
+const MAX_PRIMARY_FILES = 4;
+const MAX_FUNCTIONS = 5;
+const MAX_FUNCTION_CHARS = 1050;
+
+const ALIASES = {
   repayment: ['repay', 'repayments', 'payment', 'payments'],
   repayments: ['repay', 'repayment', 'payment', 'payments'],
   repay: ['repayment', 'repayments', 'payment', 'payments'],
-
-  interest: ['apr', 'rate', 'percentage'],
-
+  interest: ['rate', 'percentage', 'apr'],
   validation: ['validate', 'assert', 'required'],
-
   limit: ['limits', 'maximum', 'minimum', 'max', 'min'],
   limits: ['limit', 'maximum', 'minimum', 'max', 'min'],
-
-  issue: ['issuance', 'disburse', 'create'],
   issuing: ['issue', 'issuance', 'disburse', 'create'],
-
+  issue: ['issuing', 'issuance', 'disburse', 'create'],
   database: ['db', 'sqlite', 'prepare'],
   schema: ['create', 'table', 'pragma'],
-
   sql: ['select', 'insert', 'update', 'delete', 'prepare'],
-
-  failure: ['error', 'catch', 'rollback', 'throw'],
-  failures: ['error', 'catch', 'rollback', 'throw'],
+  failure: ['failures', 'error', 'catch', 'rollback', 'throw'],
+  failures: ['failure', 'error', 'catch', 'rollback', 'throw'],
 };
-
-const TERM_WEIGHTS = {
-  loan: 1,
-  loans: 1,
-  command: 1,
-  handler: 1,
-  database: 2,
-  db: 2,
-  sql: 2,
-  schema: 2,
-};
-
-// ============================================================
-// PATH SAFETY
-// ============================================================
 
 function insideRoot(candidate) {
   const full = path.resolve(candidate);
@@ -120,10 +92,6 @@ function isAllowedFile(file) {
   );
 }
 
-// ============================================================
-// FILE COLLECTION
-// ============================================================
-
 function collectFiles(dir = ROOT, output = []) {
   if (output.length >= MAX_FILES) {
     return output;
@@ -135,13 +103,7 @@ function collectFiles(dir = ROOT, output = []) {
     entries = fs.readdirSync(dir, {
       withFileTypes: true,
     });
-  } catch (error) {
-    console.error(
-      '[JARVIS Repository] Cannot scan directory:',
-      dir,
-      error.message
-    );
-
+  } catch {
     return output;
   }
 
@@ -150,19 +112,13 @@ function collectFiles(dir = ROOT, output = []) {
   );
 
   for (const entry of entries) {
-    if (output.length >= MAX_FILES) {
-      break;
-    }
+    if (output.length >= MAX_FILES) break;
 
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
+    if (entry.isSymbolicLink()) continue;
 
     const full = path.join(dir, entry.name);
 
-    if (!insideRoot(full)) {
-      continue;
-    }
+    if (!insideRoot(full)) continue;
 
     if (entry.isDirectory()) {
       if (
@@ -175,12 +131,17 @@ function collectFiles(dir = ROOT, output = []) {
       continue;
     }
 
-    if (!entry.isFile() || !isAllowedFile(full)) {
+    if (
+      !entry.isFile() ||
+      !isAllowedFile(full)
+    ) {
       continue;
     }
 
     try {
-      if (fs.statSync(full).size <= MAX_FILE_BYTES) {
+      if (
+        fs.statSync(full).size <= MAX_FILE_BYTES
+      ) {
         output.push(full);
       }
     } catch {
@@ -191,9 +152,11 @@ function collectFiles(dir = ROOT, output = []) {
   return output;
 }
 
-// ============================================================
-// SAFE SOURCE READING
-// ============================================================
+function relative(file) {
+  return path.relative(ROOT, file)
+    .split(path.sep)
+    .join('/');
+}
 
 function readSource(file) {
   if (!insideRoot(file) || !isAllowedFile(file)) {
@@ -201,11 +164,12 @@ function readSource(file) {
   }
 
   try {
-    const linkStat = fs.lstatSync(file);
+    const stat = fs.lstatSync(file);
 
     if (
-      linkStat.isSymbolicLink() ||
-      !linkStat.isFile()
+      stat.isSymbolicLink() ||
+      !stat.isFile() ||
+      stat.size > MAX_FILE_BYTES
     ) {
       return null;
     }
@@ -214,15 +178,8 @@ function readSource(file) {
     const realFile = fs.realpathSync(file);
 
     if (
-      realFile !== realRoot &&
       !realFile.startsWith(`${realRoot}${path.sep}`)
     ) {
-      return null;
-    }
-
-    const stat = fs.statSync(realFile);
-
-    if (stat.size > MAX_FILE_BYTES) {
       return null;
     }
 
@@ -240,118 +197,6 @@ function readSource(file) {
     return null;
   }
 }
-
-function relative(file) {
-  return path.relative(ROOT, file)
-    .split(path.sep)
-    .join('/');
-}
-
-// ============================================================
-// SEARCH TERMS
-// ============================================================
-
-function termsFrom(prompt) {
-  const raw = String(prompt).match(
-    /[A-Za-z_$][A-Za-z0-9_$-]*/g
-  ) || [];
-
-  const seen = new Set();
-  const terms = [];
-
-  for (const word of raw) {
-    const term = word.toLowerCase();
-
-    if (
-      term.length < 3 ||
-      STOP_WORDS.has(term) ||
-      seen.has(term)
-    ) {
-      continue;
-    }
-
-    seen.add(term);
-    terms.push(term);
-  }
-
-  const expanded = [...terms];
-
-  for (const term of terms) {
-    for (const alias of TERM_ALIASES[term] || []) {
-      if (!seen.has(alias)) {
-        seen.add(alias);
-        expanded.push(alias);
-      }
-    }
-  }
-
-  return expanded.slice(0, 16);
-}
-
-// ============================================================
-// RELEVANCE SCORING
-// ============================================================
-
-function termWeight(term) {
-  return TERM_WEIGHTS[term] || 4;
-}
-
-function countOccurrences(text, term, cap = 20) {
-  const source = String(text).toLowerCase();
-  const needle = String(term).toLowerCase();
-
-  if (!needle) {
-    return 0;
-  }
-
-  let count = 0;
-  let position = 0;
-
-  while (
-    (position = source.indexOf(needle, position)) !== -1 &&
-    count < cap
-  ) {
-    count++;
-    position += needle.length;
-  }
-
-  return count;
-}
-
-function fileScore(file, content, terms) {
-  const rel = relative(file).toLowerCase();
-
-  const base = path.basename(
-    rel,
-    path.extname(rel)
-  );
-
-  let score = 0;
-
-  for (const term of terms) {
-    const weight = termWeight(term);
-
-    if (base === term) {
-      score += 140 * weight;
-    } else if (base.includes(term)) {
-      score += 65 * weight;
-    } else if (rel.includes(term)) {
-      score += 35 * weight;
-    }
-
-    score +=
-      Math.min(
-        12,
-        countOccurrences(content, term, 12)
-      ) * weight;
-  }
-
-  return score;
-}
-
-// ============================================================
-// SOURCE REDACTION
-// ============================================================
 
 function redactSource(content) {
   let safe = String(content);
@@ -374,320 +219,400 @@ function redactSource(content) {
 
   safe = safe.replace(
     /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-    block => block
-      .split(/\r?\n/)
-      .map((line, index, array) =>
-        index === 0 || index === array.length - 1
-          ? '[REDACTED_PRIVATE_KEY]'
-          : '[REDACTED]'
-      )
-      .join('\n')
+    '[REDACTED_PRIVATE_KEY]'
   );
 
   return safe;
 }
 
-// ============================================================
-// LINE-NUMBERED EXCERPTS
-// ============================================================
-
-function formatLines(lines, start, end) {
-  return lines
-    .slice(start, end + 1)
-    .map((line, index) =>
-      `${start + index + 1}: ${line}`
-    )
-    .join('\n');
+function tokenize(value) {
+  return String(value)
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .toLowerCase()
+    .match(/[a-z0-9_$]+/g) || [];
 }
 
-function buildLineRanges(lines, terms, filenameMatched) {
-  const candidates = [];
+function termsFrom(prompt) {
+  const words = tokenize(prompt);
+  const seen = new Set();
+  const terms = [];
 
-  for (let index = 0; index < lines.length; index++) {
-    const line = lines[index].toLowerCase();
-
-    let score = 0;
-
-    for (const term of terms) {
-      const occurrences = countOccurrences(
-        line,
-        term,
-        4
-      );
-
-      if (occurrences) {
-        score += occurrences * termWeight(term);
-      }
-    }
-
-    if (score > 0) {
-      candidates.push({
-        line: index,
-        score,
-      });
-    }
-  }
-
-  candidates.sort((a, b) =>
-    b.score - a.score ||
-    a.line - b.line
-  );
-
-  const selected = [];
-
-  for (const candidate of candidates) {
-    const overlaps = selected.some(item =>
-      Math.abs(item.line - candidate.line) < 13
-    );
-
-    if (overlaps) {
+  for (const word of words) {
+    if (
+      word.length < 3 ||
+      STOP_WORDS.has(word) ||
+      seen.has(word)
+    ) {
       continue;
     }
 
-    selected.push(candidate);
+    seen.add(word);
+    terms.push(word);
+  }
 
-    if (selected.length >= 7) {
-      break;
+  for (const term of [...terms]) {
+    for (const alias of ALIASES[term] || []) {
+      if (!seen.has(alias)) {
+        seen.add(alias);
+        terms.push(alias);
+      }
     }
   }
 
-  const ranges = [];
+  return terms.slice(0, 25);
+}
 
-  // Include the beginning of filename-matched files.
-  // This helps retrieve imports and command metadata.
-  if (filenameMatched && lines.length) {
-    ranges.push({
-      start: 0,
-      end: Math.min(lines.length - 1, 18),
-      priority: 1,
-    });
-  }
-
-  // Include matching source sections throughout the file.
-  for (const item of selected) {
-    ranges.push({
-      start: Math.max(0, item.line - 5),
-      end: Math.min(lines.length - 1, item.line + 12),
-      priority: item.score + 10,
-    });
-  }
-
-  ranges.sort((a, b) =>
-    a.start - b.start
-  );
-
-  const merged = [];
-
-  for (const range of ranges) {
-    const last = merged[merged.length - 1];
-
-    if (last && range.start <= last.end + 2) {
-      last.end = Math.max(last.end, range.end);
-      last.priority = Math.max(
-        last.priority,
-        range.priority
-      );
-    } else {
-      merged.push({ ...range });
-    }
-  }
-
-  // Prioritize the most relevant sections.
-  // Every excerpt still retains its original line numbers.
-  return merged.sort((a, b) =>
-    b.priority - a.priority
+function escapeRegex(value) {
+  return String(value).replace(
+    /[.*+?^${}()|[\]\\]/g,
+    '\\$&'
   );
 }
 
-function excerpts(
-  content,
-  terms,
-  filenameMatched,
-  maxChars = 1450
-) {
-  const lines = String(content).split(/\r?\n/);
-
-  const ranges = buildLineRanges(
-    lines,
-    terms,
-    filenameMatched
+function countOccurrences(text, term, cap = 12) {
+  const pattern = new RegExp(
+    escapeRegex(term),
+    'gi'
   );
 
-  const output = [];
-  let used = 0;
-
-  for (const range of ranges) {
-    if (used >= maxChars) {
-      break;
-    }
-
-    const heading =
-      `\nLINES ${range.start + 1}-${range.end + 1}\n`;
-
-    const headingRoom = maxChars - used;
-
-    if (heading.length > headingRoom) {
-      break;
-    }
-
-    output.push(heading);
-    used += heading.length;
-
-    const block = formatLines(
-      lines,
-      range.start,
-      range.end
-    );
-
-    const remaining = maxChars - used;
-
-    if (block.length <= remaining) {
-      output.push(block);
-      used += block.length;
-    } else {
-      output.push(
-        `${block.slice(0, Math.max(0, remaining - 24))}\n[Excerpt truncated]`
-      );
-
-      used = maxChars;
-      break;
-    }
-  }
-
-  return output.join('');
-}
-
-// ============================================================
-// IMPORT DISCOVERY
-// ============================================================
-
-function importedPaths(file, content) {
-  const found = new Set();
-
-  const pattern =
-    /(?:require\s*\(\s*|from\s*|import\s*)['"](\.[^'"]+)['"]/g;
-
+  let count = 0;
   let match;
 
   while (
-    (match = pattern.exec(content)) &&
-    found.size < 20
+    (match = pattern.exec(String(text))) &&
+    count < cap
   ) {
-    found.add(match[1]);
+    count++;
   }
 
-  const resolved = [];
+  return count;
+}
 
-  for (const request of found) {
-    const base = path.resolve(
-      path.dirname(file),
-      request
-    );
+function fileScore(file, content, terms) {
+  const name = relative(file).toLowerCase();
+  const base = path.basename(
+    name,
+    path.extname(name)
+  );
 
-    if (!insideRoot(base)) {
+  let score = 0;
+
+  for (const term of terms) {
+    if (base === term) score += 180;
+    else if (base.includes(term)) score += 100;
+    else if (name.includes(term)) score += 45;
+
+    score += Math.min(
+      8,
+      countOccurrences(content, term, 8)
+    ) * 3;
+  }
+
+  return score;
+}
+
+// ------------------------------------------------------------
+// FUNCTION INDEXING
+// ------------------------------------------------------------
+
+function findMatchingBrace(source, openIndex) {
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let lineComment = false;
+  let blockComment = false;
+
+  for (
+    let index = openIndex;
+    index < source.length;
+    index++
+  ) {
+    const char = source[index];
+    const next = source[index + 1];
+
+    if (lineComment) {
+      if (char === '\n') lineComment = false;
       continue;
     }
 
-    const candidates = path.extname(base)
-      ? [base]
-      : [
-          `${base}.js`,
-          `${base}.cjs`,
-          `${base}.mjs`,
-          `${base}.json`,
-          `${base}.ts`,
-          path.join(base, 'index.js'),
-        ];
+    if (blockComment) {
+      if (char === '*' && next === '/') {
+        blockComment = false;
+        index++;
+      }
+      continue;
+    }
 
-    for (const candidate of candidates) {
-      if (
-        !insideRoot(candidate) ||
-        !isAllowedFile(candidate)
-      ) {
+    if (quote) {
+      if (escaped) {
+        escaped = false;
         continue;
       }
 
-      try {
-        if (fs.statSync(candidate).isFile()) {
-          resolved.push(candidate);
-          break;
-        }
-      } catch {
-        // Try the next extension.
+      if (char === '\\') {
+        escaped = true;
+        continue;
+      }
+
+      if (char === quote) {
+        quote = null;
+      }
+
+      continue;
+    }
+
+    if (char === '/' && next === '/') {
+      lineComment = true;
+      index++;
+      continue;
+    }
+
+    if (char === '/' && next === '*') {
+      blockComment = true;
+      index++;
+      continue;
+    }
+
+    if (
+      char === '"' ||
+      char === "'" ||
+      char === '`'
+    ) {
+      quote = char;
+      continue;
+    }
+
+    if (char === '{') depth++;
+
+    if (char === '}') {
+      depth--;
+
+      if (depth === 0) {
+        return index;
       }
     }
   }
 
-  return [...new Set(resolved)];
+  return -1;
 }
 
-// ============================================================
-// CONTEXT BUILDER
-// ============================================================
+function findFunctionBlocks(content) {
+  const source = String(content);
+  const lines = source.split(/\r?\n/);
+  const functions = [];
+  const seen = new Set();
 
-function appendWithinLimit(
-  output,
-  section,
-  maxChars = MAX_CONTEXT
-) {
-  const addition = `\n\n${section}`;
-  const remaining = maxChars - output.length;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
+    const line = lines[lineIndex];
 
-  if (remaining <= 0) {
-    return output;
-  }
+    let match =
+      line.match(/^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/) ||
+      line.match(/^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:function\b|(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>)/) ||
+      line.match(/^\s*(?:static\s+)?(?:async\s+)?([A-Za-z_$][\w$]*)\s*\([^;]*\)\s*\{/);
 
-  if (addition.length <= remaining) {
-    return output + addition;
-  }
+    if (!match) continue;
 
-  if (remaining > 120) {
-    return (
-      output +
-      addition.slice(0, remaining - 25) +
-      '\n[Context truncated]'
-    );
-  }
+    const name = match[1];
 
-  return output;
-}
-
-// ============================================================
-// COMPLETE REPOSITORY SEARCH
-// ============================================================
-
-function getRepositoryContext(prompt) {
-  const terms = termsFrom(prompt);
-
-  if (!terms.length) {
-    return '';
-  }
-
-  const files = collectFiles();
-  const ranked = [];
-
-  // Search every allowed source file.
-  // No source code is executed.
-  for (const file of files) {
-    const content = readSource(file);
-
-    if (content === null) {
+    if (
+      RESERVED_METHODS.has(name) ||
+      seen.has(`${name}:${lineIndex}`)
+    ) {
       continue;
     }
 
-    const name = relative(file);
+    const startOffset = lines
+      .slice(0, lineIndex)
+      .reduce((total, item) => total + item.length + 1, 0);
 
-    const value = fileScore(
-      file,
-      content,
-      terms
+    const openIndex = source.indexOf(
+      '{',
+      startOffset
     );
 
-    if (value > 0) {
+    if (
+      openIndex < 0 ||
+      openIndex - startOffset > 700
+    ) {
+      continue;
+    }
+
+    const closeIndex = findMatchingBrace(
+      source,
+      openIndex
+    );
+
+    if (closeIndex < 0) continue;
+
+    const code = source.slice(
+      startOffset,
+      closeIndex + 1
+    );
+
+    if (code.length < 20) continue;
+
+    seen.add(`${name}:${lineIndex}`);
+
+    functions.push({
+      name,
+      startLine: lineIndex + 1,
+      endLine: lineIndex + code.split('\n').length,
+      code,
+    });
+  }
+
+  return functions;
+}
+
+function functionScore(item, terms) {
+  const nameWords = tokenize(item.name);
+  let score = 0;
+
+  for (const term of terms) {
+    if (nameWords.includes(term)) {
+      score += 55;
+    } else if (item.name.toLowerCase().includes(term)) {
+      score += 25;
+    }
+
+    score += Math.min(
+      5,
+      countOccurrences(item.code, term, 5)
+    ) * 3;
+  }
+
+  return score;
+}
+
+// ------------------------------------------------------------
+// SQL AND SOURCE EXCERPTS
+// ------------------------------------------------------------
+
+function getSqlContext(content) {
+  const lines = String(content).split(/\r?\n/);
+  const selected = new Set();
+
+  const pattern =
+    /\.prepare\s*\(|CREATE\s+TABLE|PRAGMA|INSERT\s+INTO|UPDATE\s+\w+|SELECT\b|DELETE\s+FROM|db\.transaction/i;
+
+  for (let index = 0; index < lines.length; index++) {
+    if (!pattern.test(lines[index])) continue;
+
+    for (
+      let offset = Math.max(0, index - 1);
+      offset <= Math.min(lines.length - 1, index + 5);
+      offset++
+    ) {
+      selected.add(offset);
+    }
+  }
+
+  const ordered = [...selected].sort((a, b) => a - b);
+  const output = [];
+  let used = 0;
+
+  for (const index of ordered) {
+    const line = `${index + 1}: ${lines[index]}`;
+
+    if (used + line.length > 950) break;
+
+    output.push(line);
+    used += line.length;
+  }
+
+  return output.join('\n');
+}
+
+function getMatchingExcerpts(content, terms) {
+  const lines = String(content).split(/\r?\n/);
+  const chosen = [];
+  const used = new Set();
+
+  for (let index = 0; index < lines.length; index++) {
+    const lower = lines[index].toLowerCase();
+
+    const matched = terms.some(term =>
+      lower.includes(term)
+    );
+
+    if (!matched) continue;
+
+    for (
+      let offset = Math.max(0, index - 3);
+      offset <= Math.min(lines.length - 1, index + 5);
+      offset++
+    ) {
+      if (used.has(offset)) continue;
+
+      used.add(offset);
+      chosen.push(
+        `${offset + 1}: ${lines[offset]}`
+      );
+    }
+
+    if (chosen.join('\n').length > 1300) break;
+  }
+
+  return chosen.join('\n').slice(0, 1300);
+}
+
+// ------------------------------------------------------------
+// EXPLICIT FILE LOOKUP
+// ------------------------------------------------------------
+
+function requestedFile(prompt, files) {
+  const match = String(prompt).match(
+    /(?:^|\s)([A-Za-z0-9_./-]+\.(?:js|cjs|mjs|json|md|sql|py|sh|yml|yaml|txt|ts))\b/
+  );
+
+  if (!match) return null;
+
+  const requested = match[1];
+
+  const candidate = path.isAbsolute(requested)
+    ? path.resolve(requested)
+    : path.resolve(ROOT, requested);
+
+  if (!insideRoot(candidate)) return null;
+
+  return files.includes(candidate)
+    ? candidate
+    : null;
+}
+
+// ------------------------------------------------------------
+// MAIN REPOSITORY RETRIEVAL
+// ------------------------------------------------------------
+
+function getRepositoryContext(prompt) {
+  const terms = termsFrom(prompt);
+  const files = collectFiles();
+
+  if (!files.length) {
+    return 'VANESSA REPOSITORY: No readable source files were found.';
+  }
+
+  const requested = requestedFile(prompt, files);
+  const ranked = [];
+
+  for (const file of files) {
+    const raw = readSource(file);
+
+    if (raw === null) continue;
+
+    const content = redactSource(raw);
+    let score = fileScore(file, content, terms);
+
+    if (file === requested) {
+      score += 10000;
+    }
+
+    if (score > 0) {
       ranked.push({
         file,
-        name,
-        score: value,
+        name: relative(file),
+        content,
+        score,
       });
     }
   }
@@ -700,136 +625,142 @@ function getRepositoryContext(prompt) {
   if (!ranked.length) {
     return [
       'VANESSA REPOSITORY SEARCH',
-      `No source matches for: ${terms.join(', ')}.`,
+      `No source matches were found for: ${terms.join(', ')}.`,
       `Files scanned: ${files.length}.`,
     ].join('\n');
   }
 
-  // Retrieve the strongest matching files.
   const primary = ranked.slice(
     0,
     MAX_PRIMARY_FILES
   );
 
-  const sections = [];
-
-  const included = new Set(
-    primary.map(item => item.file)
-  );
-
-  for (const item of primary) {
-    const content = readSource(item.file);
-
-    if (content === null) {
-      continue;
-    }
-
-    const filenameMatched = terms.some(term =>
-      item.name.toLowerCase().includes(term)
-    );
-
-    const excerpt = excerpts(
-      redactSource(content),
-      terms,
-      filenameMatched,
-      1450
-    );
-
-    sections.push([
-      `SOURCE FILE: ${item.name}`,
-      `RELEVANCE SCORE: ${item.score}`,
-      `TOTAL LINES: ${content.split(/\r?\n/).length}`,
-      excerpt || '[No matching line excerpts found.]',
-    ].join('\n'));
-  }
-
-  // Follow imports into related handlers and services.
-  let relatedCount = 0;
-
-  for (const item of primary) {
-    const sourceContent = readSource(item.file);
-
-    if (sourceContent === null) {
-      continue;
-    }
-
-    const imports = importedPaths(
-      item.file,
-      sourceContent
-    );
-
-    for (const imported of imports) {
-      if (included.has(imported)) {
-        continue;
-      }
-
-      included.add(imported);
-
-      const content = readSource(imported);
-
-      if (content === null) {
-        continue;
-      }
-
-      const relatedTerms = termsFrom(
-        `${prompt} ${path.basename(imported)}`
-      );
-
-      const excerpt = excerpts(
-        redactSource(content),
-        relatedTerms,
-        true,
-        500
-      );
-
-      sections.push([
-        `RELATED IMPORTED FILE: ${relative(imported)}`,
-        `IMPORTED BY: ${item.name}`,
-        `TOTAL LINES: ${content.split(/\r?\n/).length}`,
-        excerpt || '[No matching excerpts found.]',
-      ].join('\n'));
-
-      relatedCount++;
-
-      if (relatedCount >= MAX_RELATED_FILES) {
-        break;
-      }
-    }
-
-    if (relatedCount >= MAX_RELATED_FILES) {
-      break;
-    }
-  }
-
-  // Assemble context without discarding the first useful match.
-  let output = [
-    'VANESSA REPOSITORY SEARCH',
-    `READ-ONLY SNAPSHOT: ${ROOT}`,
-    `SEARCH TERMS: ${terms.join(', ')}`,
+  const header = [
+    'VANESSA REPOSITORY RETRIEVAL',
+    `READ-ONLY SOURCE: ${ROOT}`,
     `FILES SCANNED: ${files.length}`,
     `MATCHING FILES: ${ranked.length}`,
-    `PRIMARY FILES: ${primary.map(item => item.name).join(', ')}`,
-    'The following excerpts include original source line numbers.',
-    'Use only supplied evidence. Do not assume unseen functions or behavior.',
+    `SEARCH TERMS: ${terms.join(', ')}`,
+    `MATCHED FILES: ${primary.map(item => item.name).join(', ')}`,
+    'Source line numbers refer to the original files.',
+    'Only supplied source establishes implementation behavior.',
   ].join('\n');
 
-  for (const section of sections) {
-    output = appendWithinLimit(
-      output,
-      section
+  const sections = [];
+  const allFunctions = [];
+
+  for (const item of primary) {
+    const functions = findFunctionBlocks(
+      item.content
     );
 
-    if (output.length >= MAX_CONTEXT) {
-      break;
+    for (const fn of functions) {
+      const score = functionScore(fn, terms);
+
+      if (score > 0) {
+        allFunctions.push({
+          ...fn,
+          file: item.name,
+          score,
+        });
+      }
     }
+
+    sections.push({
+      priority: 2,
+      text: [
+        `SOURCE FILE: ${item.name}`,
+        `RELEVANCE SCORE: ${item.score}`,
+        `TOTAL LINES: ${item.content.split(/\r?\n/).length}`,
+      ].join('\n'),
+    });
+  }
+
+  allFunctions.sort((a, b) =>
+    b.score - a.score ||
+    a.file.localeCompare(b.file) ||
+    a.startLine - b.startLine
+  );
+
+  const chosenFunctions = allFunctions.slice(
+    0,
+    MAX_FUNCTIONS
+  );
+
+  for (const fn of chosenFunctions) {
+    const code = fn.code.length > MAX_FUNCTION_CHARS
+      ? `${fn.code.slice(0, MAX_FUNCTION_CHARS)}\n[Function excerpt truncated]`
+      : fn.code;
+
+    sections.push({
+      priority: 1,
+      text: [
+        `SOURCE FUNCTION: ${fn.name}`,
+        `FILE: ${fn.file}`,
+        `LINES: ${fn.startLine}-${fn.endLine}`,
+        code,
+      ].join('\n'),
+    });
+  }
+
+  // Retrieve prepared statements, table definitions and SQL.
+  for (const item of primary.slice(0, 2)) {
+    const sql = getSqlContext(item.content);
+
+    if (sql) {
+      sections.push({
+        priority: 1,
+        text: [
+          `DATABASE / SQL SOURCE: ${item.name}`,
+          sql,
+        ].join('\n'),
+      });
+    }
+  }
+
+  // Fallback to relevant original source lines when no
+  // function definitions were identified.
+  if (!chosenFunctions.length) {
+    for (const item of primary) {
+      const excerpt = getMatchingExcerpts(
+        item.content,
+        terms
+      );
+
+      if (excerpt) {
+        sections.push({
+          priority: 1,
+          text: [
+            `SOURCE EXCERPTS: ${item.name}`,
+            excerpt,
+          ].join('\n'),
+        });
+      }
+    }
+  }
+
+  sections.sort((a, b) =>
+    a.priority - b.priority
+  );
+
+  let output = header;
+
+  for (const section of sections) {
+    const addition = `\n\n${section.text}`;
+
+    if (output.length + addition.length > MAX_CONTEXT) {
+      continue;
+    }
+
+    output += addition;
+  }
+
+  if (output.length >= MAX_CONTEXT - 20) {
+    output += '\n[Repository context reached its size limit.]';
   }
 
   return output;
 }
-
-// ============================================================
-// EXPORTS
-// ============================================================
 
 module.exports = {
   getRepositoryContext,
