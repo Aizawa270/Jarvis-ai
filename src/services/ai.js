@@ -10,7 +10,7 @@ const {
 } = require('./database');
 
 const {
-  getVanessaStatusContext,
+  getVanessaStatusData,
 } = require('./vanessaStatus');
 
 const {
@@ -42,7 +42,6 @@ const groq = new Groq({
 const MAX_HISTORY_MESSAGES = 2;
 const MAX_HISTORY_CHARS = 180;
 const MAX_PROMPT_CHARS = 1200;
-const MAX_STATUS_CONTEXT = 1200;
 
 // ============================================================
 // SYSTEM PROMPT
@@ -57,7 +56,7 @@ PERSONALITY:
 - Keep answers concise unless detail is needed.
 - Avoid unnecessary disclaimers.
 - Do not repeatedly introduce yourself.
-- Sound like a capable personal assistant, not a monitoring program.
+- Sound like a capable personal assistant.
 - Never expose internal implementation details unnecessarily.
 
 GENERAL BEHAVIOR:
@@ -68,7 +67,7 @@ GENERAL BEHAVIOR:
 - Never invent facts or claim actions you did not perform.
 - Keep responses suitable for Discord.
 - Respond directly.
-- Do not introduce unrelated projects, features or technical details.
+- Do not introduce unrelated projects or technical details.
 
 CONVERSATION MEMORY:
 - Use the recent conversation history provided.
@@ -95,27 +94,22 @@ VANESSA IDENTITY — PERMANENT KNOWLEDGE:
 - You do not need repository retrieval to explain who Vanessa is.
 - When asked who Vanessa is, explain her identity directly and naturally.
 - Make it clear that you are JARVIS, the owner's separate AI assistant.
-- Do not invent additional features or claim that every historical feature is currently enabled.
+- Do not invent additional features or claim every historical feature is currently enabled.
 
 PROJECT PRIVACY AND TOPIC RELEVANCE:
-- Do not bring up Vanessa unless the current user message explicitly mentions Vanessa or clearly continues an active Vanessa conversation.
+- Do not bring up Vanessa unless the current message explicitly mentions Vanessa or clearly continues an active Vanessa conversation.
 - Do not assume a generic coding, database, Discord or bot question is about Vanessa.
-- Do not mention Vanessa's commands, source code, status, features or implementation in an unrelated answer.
+- Do not mention Vanessa's commands, source code, status or implementation in unrelated answers.
 - Permanent identity knowledge does not automatically trigger source retrieval.
 - Only use Vanessa source retrieval when the current message explicitly mentions Vanessa and asks about its code, behavior, features, commands, implementation or database.
-- Only use Vanessa status information when the current message explicitly mentions Vanessa and asks about its status or runtime, or clearly follows up on a recent Vanessa status conversation.
+- Vanessa runtime questions are handled using trusted runtime data, not guesses.
 
 VANESSA STATUS:
-- When runtime information is supplied, use it as the source of truth for Vanessa's runtime.
-- State uptime naturally, for example:
-  "Vanessa has been online for about 26.7 hours."
-- Use approximate wording for runtime values.
-- Do not mention PM2, status collectors, monitoring files, read-only feeds, timestamps, refresh intervals or data age unless the owner explicitly asks how the information is obtained or how recent it is.
-- Do not append routine technical notes or disclaimers to status answers.
-- When supplied with Vanessa runtime data, never answer using JARVIS's own runtime or availability.
-- Never claim runtime information was not provided when trusted runtime data is present.
-- If Vanessa runtime information is unavailable, say that you cannot currently verify Vanessa's status.
-- Never invent missing values.
+- Use trusted runtime metrics when they are supplied.
+- Never substitute JARVIS's own runtime or availability.
+- Never claim that runtime information was not provided when it is available.
+- Do not invent CPU, RAM, uptime or restart values.
+- Speak naturally and avoid monitoring-system disclaimers.
 - You cannot restart, stop, deploy or modify production Vanessa.
 
 VANESSA SOURCE CODE:
@@ -181,7 +175,7 @@ function isVanessaIdentityQuestion(prompt) {
 }
 
 const STATUS_PATTERN =
-  /\b(status|online|offline|uptime|runtime|run\s*time|running\s*time|how\s+long|running|process|restart|restarts|cpu|ram|memory|resource|health|alive)\b/i;
+  /\b(status|online|offline|uptime|runtime|run\s*time|running\s*time|how\s+long|been\s+online|cpu|processor|ram|memory|resource|health|alive|restart|restarts|running)\b/i;
 
 const STATUS_FOLLOWUP_PATTERN =
   /\b(she|her|he|him|it|its|that|there|then|also|and|what\s+about)\b/i;
@@ -189,17 +183,15 @@ const STATUS_FOLLOWUP_PATTERN =
 function isVanessaStatusQuestion(prompt, userId) {
   const text = String(prompt);
 
-  // Direct Vanessa runtime/status question.
+  // Direct Vanessa status question.
   if (explicitlyMentionsVanessa(text)) {
     return STATUS_PATTERN.test(text);
   }
 
-  // The current message must actually ask about runtime/status.
   if (!STATUS_PATTERN.test(text)) {
     return false;
   }
 
-  // Follow-ups must contain a reference to the previous subject.
   if (!STATUS_FOLLOWUP_PATTERN.test(text)) {
     return false;
   }
@@ -220,11 +212,10 @@ function isVanessaStatusQuestion(prompt, userId) {
       .slice(-5)
       .reverse();
 
-    // Follow the recent Vanessa conversation backwards.
     for (const message of recentUserMessages) {
       const previousText = message.content;
 
-      // An explicit Vanessa status question establishes context.
+      // An explicit Vanessa message establishes the subject.
       if (explicitlyMentionsVanessa(previousText)) {
         return (
           STATUS_PATTERN.test(previousText) ||
@@ -232,7 +223,7 @@ function isVanessaStatusQuestion(prompt, userId) {
         );
       }
 
-      // Continue through natural status follow-ups.
+      // Continue through consecutive status follow-ups.
       if (
         STATUS_PATTERN.test(previousText) &&
         STATUS_FOLLOWUP_PATTERN.test(previousText)
@@ -270,11 +261,7 @@ function isVanessaRepositoryQuestion(prompt) {
     return false;
   }
 
-  // Identity and runtime requests do not need source retrieval.
-  if (
-    isVanessaIdentityQuestion(text) ||
-    STATUS_PATTERN.test(text)
-  ) {
+  if (isVanessaIdentityQuestion(text)) {
     return false;
   }
 
@@ -296,6 +283,163 @@ function isVanessaRepositoryQuestion(prompt) {
     mentionsFeature ||
     asksHowItWorks
   );
+}
+
+// ============================================================
+// VANESSA STATUS FORMATTING
+// ============================================================
+
+function formatDuration(totalSeconds) {
+  let remaining = Math.max(
+    0,
+    Math.floor(totalSeconds)
+  );
+
+  const days = Math.floor(remaining / 86400);
+  remaining %= 86400;
+
+  const hours = Math.floor(remaining / 3600);
+  remaining %= 3600;
+
+  const minutes = Math.floor(remaining / 60);
+  const seconds = remaining % 60;
+
+  const parts = [];
+
+  if (days > 0) {
+    parts.push(`${days} day${days === 1 ? '' : 's'}`);
+  }
+
+  if (hours > 0) {
+    parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  }
+
+  if (minutes > 0) {
+    parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  }
+
+  if (parts.length === 0 && seconds > 0) {
+    parts.push(`${seconds} second${seconds === 1 ? '' : 's'}`);
+  }
+
+  return parts.length > 0
+    ? parts.join(', ').replace(/, ([^,]*)$/, ' and $1')
+    : 'less than a minute';
+}
+
+function saveStatusExchange(userId, prompt, answer) {
+  try {
+    saveExchange(userId, prompt, answer);
+  } catch (error) {
+    console.error(
+      '[JARVIS] Status conversation save failed:',
+      error.message
+    );
+  }
+}
+
+function getVanessaStatusAnswer(prompt, userId) {
+  if (!isVanessaStatusQuestion(prompt, userId)) {
+    return null;
+  }
+
+  const data = getVanessaStatusData();
+
+  if (!data || !data.available) {
+    return "I can't currently verify Vanessa's runtime status.";
+  }
+
+  const text = String(prompt);
+
+  const asksUptime =
+    /\b(uptime|runtime|run\s*time|running\s*time|how\s+long|been\s+online|online\s+for)\b/i.test(text);
+
+  const asksCpu =
+    /\b(cpu|processor)\b/i.test(text);
+
+  const asksMemory =
+    /\b(ram|memory)\b/i.test(text);
+
+  const asksRestarts =
+    /\b(restart|restarts|unstable)\b/i.test(text);
+
+  const asksOnline =
+    /\b(online|offline|alive|running)\b/i.test(text);
+
+  const asksOverview =
+    /\b(status|overview|health|metrics|resources|all)\b/i.test(text);
+
+  const parts = [];
+
+  const status = String(data.status || 'unknown').toLowerCase();
+
+  if (
+    asksOnline ||
+    asksUptime ||
+    asksOverview
+  ) {
+    if (status === 'online') {
+      parts.push('Vanessa is currently online.');
+    } else if (status === 'offline' || status === 'stopped') {
+      parts.push('Vanessa is currently offline.');
+    } else {
+      parts.push(`Vanessa's current status is ${status}.`);
+    }
+  }
+
+  if (asksUptime || asksOverview) {
+    if (data.uptimeSeconds !== null) {
+      parts.push(
+        `She has been running for about ${formatDuration(data.uptimeSeconds)}.`
+      );
+    } else {
+      parts.push('Her uptime is currently unavailable.');
+    }
+  }
+
+  if (asksCpu || asksOverview) {
+    if (data.cpuPercent !== null) {
+      parts.push(
+        `CPU usage is approximately ${data.cpuPercent}%.`
+      );
+    } else {
+      parts.push('CPU usage is currently unavailable.');
+    }
+  }
+
+  if (asksMemory || asksOverview) {
+    if (data.memoryMiB !== null) {
+      parts.push(
+        `RAM usage is approximately ${data.memoryMiB} MiB.`
+      );
+    } else {
+      parts.push('RAM usage is currently unavailable.');
+    }
+  }
+
+  if (asksRestarts || asksOverview) {
+    if (data.restarts !== null) {
+      parts.push(
+        `She has ${data.restarts} recorded restarts.`
+      );
+    }
+
+    if (data.unstableRestarts !== null) {
+      parts.push(
+        `Unstable restarts: ${data.unstableRestarts}.`
+      );
+    }
+  }
+
+  if (parts.length === 0) {
+    if (status === 'online') {
+      return 'Vanessa is currently online.';
+    }
+
+    return `Vanessa's current status is ${status}.`;
+  }
+
+  return parts.join(' ');
 }
 
 // ============================================================
@@ -326,7 +470,6 @@ function compactHistory(userId, allowVanessaHistory) {
     typeof message.content === 'string'
   );
 
-  // Keep unrelated conversations separate from Vanessa.
   if (!allowVanessaHistory) {
     messages = messages.filter(message =>
       !/\bvanessa\b/i.test(message.content)
@@ -395,71 +538,17 @@ function getVanessaCodeContext(prompt, isOwner) {
 }
 
 // ============================================================
-// VANESSA STATUS RETRIEVAL
-// ============================================================
-
-function getVanessaStatus(prompt, userId) {
-  if (!isVanessaStatusQuestion(prompt, userId)) {
-    return '';
-  }
-
-  try {
-    const context = getVanessaStatusContext();
-
-    if (
-      typeof context !== 'string' ||
-      !context.trim()
-    ) {
-      return `
-VANESSA RUNTIME DATA:
-Unavailable. Current runtime information could not be verified.
-Do not guess Vanessa's status or use JARVIS's own runtime.
-`;
-    }
-
-    return [
-      'VANESSA STATUS REQUEST:',
-      'Use the following data to answer the current question about Vanessa.',
-      'Never substitute JARVIS runtime information.',
-      context.slice(0, MAX_STATUS_CONTEXT),
-    ].join('\n\n');
-  } catch (error) {
-    console.error(
-      '[JARVIS] Vanessa status retrieval failed:',
-      error.message
-    );
-
-    return `
-VANESSA RUNTIME DATA:
-Unavailable. Current runtime information could not be verified.
-Do not guess Vanessa's status or use JARVIS's own runtime.
-`;
-  }
-}
-
-// ============================================================
 // MESSAGE CONSTRUCTION
 // ============================================================
 
 function buildMessages(userId, prompt, isOwner) {
-  const statusQuestion = isVanessaStatusQuestion(
-    prompt,
-    userId
-  );
-
   const allowVanessaHistory =
     explicitlyMentionsVanessa(prompt) ||
-    statusQuestion;
+    isVanessaStatusQuestion(prompt, userId);
 
-  // Do not include stale assistant status answers when
-  // fresh runtime data is being retrieved.
-  const history = statusQuestion
-    ? []
-    : compactHistory(userId, allowVanessaHistory);
-
-  const statusContext = getVanessaStatus(
-    prompt,
-    userId
+  const history = compactHistory(
+    userId,
+    allowVanessaHistory
   );
 
   const codeContext = getVanessaCodeContext(
@@ -472,13 +561,6 @@ function buildMessages(userId, prompt, isOwner) {
       role: 'system',
       content: SYSTEM_PROMPT,
     },
-
-    ...(statusContext
-      ? [{
-          role: 'system',
-          content: statusContext,
-        }]
-      : []),
 
     ...(codeContext
       ? [{
@@ -508,7 +590,6 @@ async function requestCompletion(messages) {
     model,
     messages,
 
-    // JARVIS does not have model-callable tools.
     tool_choice: 'none',
 
     temperature: 0,
@@ -523,7 +604,6 @@ async function requestCompletion(messages) {
       ? message.content.trim()
       : '';
 
-  // Never execute or trust model-generated tool calls.
   if (
     Array.isArray(message?.tool_calls) &&
     message.tool_calls.length > 0
@@ -555,6 +635,23 @@ async function askJarvis(userId, prompt) {
     Boolean(ownerId) &&
     String(userId) === String(ownerId);
 
+  // Vanessa status answers are deterministic.
+  // Groq is not asked to interpret or guess metrics.
+  const statusAnswer = getVanessaStatusAnswer(
+    prompt,
+    userId
+  );
+
+  if (statusAnswer !== null) {
+    saveStatusExchange(
+      userId,
+      prompt,
+      statusAnswer
+    );
+
+    return statusAnswer;
+  }
+
   const messages = buildMessages(
     userId,
     prompt,
@@ -563,8 +660,6 @@ async function askJarvis(userId, prompt) {
 
   let answer = await requestCompletion(messages);
 
-  // Retry once without previous conversation history
-  // if the model returns an empty response.
   if (!answer) {
     const reducedMessages = [
       messages[0],
