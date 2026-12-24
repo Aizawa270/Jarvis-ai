@@ -3,7 +3,9 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT = '/var/lib/jarvis/workspaces/vanessa-source';
+const ROOT = path.resolve(
+  '/var/lib/jarvis/workspaces/vanessa-source'
+);
 
 const SKIP_DIRS = new Set([
   '.git',
@@ -29,29 +31,73 @@ const EXTENSIONS = new Set([
   '.ts',
 ]);
 
-const STOP = new Set([
-  'the', 'and', 'for', 'with', 'from',
-  'that', 'this', 'what', 'where', 'when',
-  'which', 'does', 'how', 'work', 'works',
-  'working', 'explain', 'tell', 'show',
-  'find', 'search', 'read', 'code',
-  'codebase', 'vanessa', 'file', 'files',
-  'function', 'functions', 'command',
-  'commands', 'cmd', 'please', 'about',
-  'into', 'there', 'their', 'have',
-  'using', 'could', 'would', 'should',
-  'can', 'you', 'your', 'me', 'my',
-  'want', 'need', 'make', 'give', 'look',
-  'check', 'help', 'implementation',
-  'exactly', 'after', 'before', 'happens',
-  'happen', 'include', 'every', 'actual',
-  'source', 'confirmed', 'behavior',
-  'details', 'trace', 'inside', 'its', 'are',
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this',
+  'what', 'where', 'when', 'which', 'does', 'how',
+  'work', 'works', 'working', 'explain', 'tell', 'show',
+  'find', 'search', 'read', 'code', 'codebase', 'vanessa',
+  'file', 'files', 'function', 'functions', 'command',
+  'commands', 'cmd', 'please', 'about', 'into', 'there',
+  'their', 'have', 'using', 'could', 'would', 'should',
+  'can', 'you', 'your', 'me', 'my', 'want', 'need',
+  'make', 'give', 'look', 'check', 'help', 'implementation',
+  'exactly', 'after', 'before', 'happens', 'happen',
+  'include', 'every', 'actual', 'source', 'confirmed',
+  'behavior', 'details', 'trace', 'inside', 'its', 'are',
+  'continue', 'remaining', 'sections', 'section', 'repeat',
+  'entry', 'point', 'entrypoint', 'imports', 'import',
+  'called', 'specific', 'complete', 'explanation',
+  'relevant', 'related', 'separate', 'following', 'entire',
+  'beginning', 'ending', 'end', 'start', 'first', 'last',
+  'provide', 'retrieve', 'retrieved', 'supplied', 'provided',
+  'original', 'exact', 'line', 'lines', 'number', 'numbers',
+  'path', 'paths', 'below', 'above', 'based', 'code',
 ]);
 
-const MAX_FILES = 600;
-const MAX_FILE_BYTES = 250 * 1024;
+const MAX_FILES = 700;
+const MAX_FILE_BYTES = 300 * 1024;
 const MAX_CONTEXT = 5200;
+const MAX_PRIMARY_FILES = 3;
+const MAX_RELATED_FILES = 2;
+
+const TERM_ALIASES = {
+  repayment: ['repay', 'repayments', 'payment', 'payments'],
+  repayments: ['repay', 'repayment', 'payment', 'payments'],
+  repay: ['repayment', 'repayments', 'payment', 'payments'],
+
+  interest: ['apr', 'rate', 'percentage'],
+
+  validation: ['validate', 'assert', 'required'],
+
+  limit: ['limits', 'maximum', 'minimum', 'max', 'min'],
+  limits: ['limit', 'maximum', 'minimum', 'max', 'min'],
+
+  issue: ['issuance', 'disburse', 'create'],
+  issuing: ['issue', 'issuance', 'disburse', 'create'],
+
+  database: ['db', 'sqlite', 'prepare'],
+  schema: ['create', 'table', 'pragma'],
+
+  sql: ['select', 'insert', 'update', 'delete', 'prepare'],
+
+  failure: ['error', 'catch', 'rollback', 'throw'],
+  failures: ['error', 'catch', 'rollback', 'throw'],
+};
+
+const TERM_WEIGHTS = {
+  loan: 1,
+  loans: 1,
+  command: 1,
+  handler: 1,
+  database: 2,
+  db: 2,
+  sql: 2,
+  schema: 2,
+};
+
+// ============================================================
+// PATH SAFETY
+// ============================================================
 
 function insideRoot(candidate) {
   const full = path.resolve(candidate);
@@ -62,11 +108,7 @@ function insideRoot(candidate) {
   );
 }
 
-// ============================================================
-// FILE COLLECTION
-// ============================================================
-
-function allowed(file) {
+function isAllowedFile(file) {
   const name = path.basename(file).toLowerCase();
   const ext = path.extname(file).toLowerCase();
 
@@ -74,13 +116,17 @@ function allowed(file) {
     EXTENSIONS.has(ext) &&
     name !== '.env' &&
     !name.startsWith('.env.') &&
-    !/\.(sqlite|sqlite3|db|pem|key|p12|pfx|log|bak|zip|gz)$/i.test(name)
+    !/\.(?:sqlite|sqlite3|db|pem|key|p12|pfx|log|bak|zip|gz)$/i.test(name)
   );
 }
 
-function collect(dir = ROOT, out = []) {
-  if (out.length >= MAX_FILES) {
-    return out;
+// ============================================================
+// FILE COLLECTION
+// ============================================================
+
+function collectFiles(dir = ROOT, output = []) {
+  if (output.length >= MAX_FILES) {
+    return output;
   }
 
   let entries;
@@ -96,7 +142,7 @@ function collect(dir = ROOT, out = []) {
       error.message
     );
 
-    return out;
+    return output;
   }
 
   entries.sort((a, b) =>
@@ -104,11 +150,10 @@ function collect(dir = ROOT, out = []) {
   );
 
   for (const entry of entries) {
-    if (out.length >= MAX_FILES) {
+    if (output.length >= MAX_FILES) {
       break;
     }
 
-    // Never follow symlinks.
     if (entry.isSymbolicLink()) {
       continue;
     }
@@ -124,34 +169,34 @@ function collect(dir = ROOT, out = []) {
         !SKIP_DIRS.has(entry.name) &&
         !entry.name.startsWith('.')
       ) {
-        collect(full, out);
+        collectFiles(full, output);
       }
 
       continue;
     }
 
-    if (entry.isFile() && allowed(full)) {
-      try {
-        const stat = fs.statSync(full);
+    if (!entry.isFile() || !isAllowedFile(full)) {
+      continue;
+    }
 
-        if (stat.size <= MAX_FILE_BYTES) {
-          out.push(full);
-        }
-      } catch {
-        // Skip inaccessible files.
+    try {
+      if (fs.statSync(full).size <= MAX_FILE_BYTES) {
+        output.push(full);
       }
+    } catch {
+      // Ignore inaccessible files.
     }
   }
 
-  return out;
+  return output;
 }
 
 // ============================================================
-// SAFE FILE READING
+// SAFE SOURCE READING
 // ============================================================
 
 function readSource(file) {
-  if (!insideRoot(file) || !allowed(file)) {
+  if (!insideRoot(file) || !isAllowedFile(file)) {
     return null;
   }
 
@@ -212,60 +257,96 @@ function termsFrom(prompt) {
   ) || [];
 
   const seen = new Set();
+  const terms = [];
 
-  return raw
-    .map(word => word.toLowerCase())
-    .filter(word => {
-      if (
-        word.length < 3 ||
-        STOP.has(word) ||
-        seen.has(word)
-      ) {
-        return false;
+  for (const word of raw) {
+    const term = word.toLowerCase();
+
+    if (
+      term.length < 3 ||
+      STOP_WORDS.has(term) ||
+      seen.has(term)
+    ) {
+      continue;
+    }
+
+    seen.add(term);
+    terms.push(term);
+  }
+
+  const expanded = [...terms];
+
+  for (const term of terms) {
+    for (const alias of TERM_ALIASES[term] || []) {
+      if (!seen.has(alias)) {
+        seen.add(alias);
+        expanded.push(alias);
       }
+    }
+  }
 
-      seen.add(word);
-      return true;
-    })
-    .slice(0, 8);
+  return expanded.slice(0, 16);
 }
 
 // ============================================================
 // RELEVANCE SCORING
 // ============================================================
 
-function occurrences(text, term) {
+function termWeight(term) {
+  return TERM_WEIGHTS[term] || 4;
+}
+
+function countOccurrences(text, term, cap = 20) {
   const source = String(text).toLowerCase();
+  const needle = String(term).toLowerCase();
+
+  if (!needle) {
+    return 0;
+  }
 
   let count = 0;
-  let at = 0;
+  let position = 0;
 
   while (
-    (at = source.indexOf(term, at)) !== -1 &&
-    count < 12
+    (position = source.indexOf(needle, position)) !== -1 &&
+    count < cap
   ) {
     count++;
-    at += term.length;
+    position += needle.length;
   }
 
   return count;
 }
 
-function score(file, content, terms) {
-  const name = file.toLowerCase();
+function fileScore(file, content, terms) {
+  const rel = relative(file).toLowerCase();
 
-  let total = 0;
+  const base = path.basename(
+    rel,
+    path.extname(rel)
+  );
+
+  let score = 0;
 
   for (const term of terms) {
-    if (name.includes(term)) {
-      // A matching filename gets priority.
-      total += 20;
+    const weight = termWeight(term);
+
+    if (base === term) {
+      score += 140 * weight;
+    } else if (base.includes(term)) {
+      score += 65 * weight;
+    } else if (rel.includes(term)) {
+      score += 35 * weight;
     }
 
-    total += occurrences(content, term);
+    score +=
+      Math.min(
+        12,
+        countOccurrences(content, term, 12)
+      ) * weight;
   }
 
-  return total;
+  return score;
 }
 
 // ============================================================
@@ -275,7 +356,6 @@ function score(file, content, terms) {
 function redactSource(content) {
   let safe = String(content);
 
-  // Redact obvious inline secrets.
   safe = safe.replace(
     /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|bot[_-]?token|client[_-]?secret|password|passwd|secret|authorization)\s*[:=]\s*)(['"`])[^'"`\r\n]*\2/gi,
     (_match, prefix, quote) =>
@@ -292,7 +372,6 @@ function redactSource(content) {
     '[REDACTED_TOKEN]'
   );
 
-  // Redact private-key blocks.
   safe = safe.replace(
     /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
     block => block
@@ -321,113 +400,156 @@ function formatLines(lines, start, end) {
     .join('\n');
 }
 
-function excerpts(
-  content,
-  terms,
-  filenameMatched,
-  maxChars = 1050
-) {
-  const lines = String(content).split(/\r?\n/);
-  const hits = [];
+function buildLineRanges(lines, terms, filenameMatched) {
+  const candidates = [];
 
-  // Locate matching source lines.
-  for (let i = 0; i < lines.length; i++) {
-    if (
-      terms.some(term =>
-        lines[i].toLowerCase().includes(term)
-      )
-    ) {
-      hits.push(i);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index].toLowerCase();
+
+    let score = 0;
+
+    for (const term of terms) {
+      const occurrences = countOccurrences(
+        line,
+        term,
+        4
+      );
+
+      if (occurrences) {
+        score += occurrences * termWeight(term);
+      }
+    }
+
+    if (score > 0) {
+      candidates.push({
+        line: index,
+        score,
+      });
+    }
+  }
+
+  candidates.sort((a, b) =>
+    b.score - a.score ||
+    a.line - b.line
+  );
+
+  const selected = [];
+
+  for (const candidate of candidates) {
+    const overlaps = selected.some(item =>
+      Math.abs(item.line - candidate.line) < 13
+    );
+
+    if (overlaps) {
+      continue;
+    }
+
+    selected.push(candidate);
+
+    if (selected.length >= 7) {
+      break;
     }
   }
 
   const ranges = [];
 
-  // If the filename matched but there are no content
-  // matches, return the beginning of the file.
-  if (!hits.length && filenameMatched) {
+  // Include the beginning of filename-matched files.
+  // This helps retrieve imports and command metadata.
+  if (filenameMatched && lines.length) {
     ranges.push({
       start: 0,
-      end: Math.min(lines.length - 1, 30),
+      end: Math.min(lines.length - 1, 18),
+      priority: 1,
     });
-  } else {
-    for (const hit of hits.slice(0, 6)) {
-      const start = Math.max(0, hit - 4);
-      const end = Math.min(lines.length - 1, hit + 9);
+  }
 
-      const last = ranges[ranges.length - 1];
+  // Include matching source sections throughout the file.
+  for (const item of selected) {
+    ranges.push({
+      start: Math.max(0, item.line - 5),
+      end: Math.min(lines.length - 1, item.line + 12),
+      priority: item.score + 10,
+    });
+  }
 
-      if (last && start <= last.end + 2) {
-        last.end = Math.max(last.end, end);
-      } else {
-        ranges.push({
-          start,
-          end,
-        });
-      }
+  ranges.sort((a, b) =>
+    a.start - b.start
+  );
 
-      if (ranges.length >= 4) {
-        break;
-      }
+  const merged = [];
+
+  for (const range of ranges) {
+    const last = merged[merged.length - 1];
+
+    if (last && range.start <= last.end + 2) {
+      last.end = Math.max(last.end, range.end);
+      last.priority = Math.max(
+        last.priority,
+        range.priority
+      );
+    } else {
+      merged.push({ ...range });
     }
   }
+
+  // Prioritize the most relevant sections.
+  // Every excerpt still retains its original line numbers.
+  return merged.sort((a, b) =>
+    b.priority - a.priority
+  );
+}
+
+function excerpts(
+  content,
+  terms,
+  filenameMatched,
+  maxChars = 1450
+) {
+  const lines = String(content).split(/\r?\n/);
+
+  const ranges = buildLineRanges(
+    lines,
+    terms,
+    filenameMatched
+  );
 
   const output = [];
   let used = 0;
 
-  const limit = Math.max(250, maxChars);
-
-  function append(text) {
-    if (used >= limit) {
-      return false;
-    }
-
-    const remaining = limit - used;
-
-    if (text.length <= remaining) {
-      output.push(text);
-      used += text.length;
-      return true;
-    }
-
-    const marker = '\n[Excerpt truncated]';
-
-    output.push(
-      text.slice(
-        0,
-        Math.max(0, remaining - marker.length)
-      ) + marker
-    );
-
-    used = limit;
-
-    return false;
-  }
-
   for (const range of ranges) {
-    if (
-      !append(
-        `\nLINES ${range.start + 1}-${range.end + 1}\n`
-      )
-    ) {
+    if (used >= maxChars) {
       break;
     }
 
-    for (
-      let i = range.start;
-      i <= range.end;
-      i++
-    ) {
-      const line = lines[i].length > 300
-        ? `${lines[i].slice(0, 300)} ...`
-        : lines[i];
+    const heading =
+      `\nLINES ${range.start + 1}-${range.end + 1}\n`;
 
-      if (!append(`${i + 1}: ${line}\n`)) {
-        break;
-      }
+    const headingRoom = maxChars - used;
+
+    if (heading.length > headingRoom) {
+      break;
     }
 
-    if (used >= limit) {
+    output.push(heading);
+    used += heading.length;
+
+    const block = formatLines(
+      lines,
+      range.start,
+      range.end
+    );
+
+    const remaining = maxChars - used;
+
+    if (block.length <= remaining) {
+      output.push(block);
+      used += block.length;
+    } else {
+      output.push(
+        `${block.slice(0, Math.max(0, remaining - 24))}\n[Excerpt truncated]`
+      );
+
+      used = maxChars;
       break;
     }
   }
@@ -449,7 +571,7 @@ function importedPaths(file, content) {
 
   while (
     (match = pattern.exec(content)) &&
-    found.size < 12
+    found.size < 20
   ) {
     found.add(match[1]);
   }
@@ -480,7 +602,7 @@ function importedPaths(file, content) {
     for (const candidate of candidates) {
       if (
         !insideRoot(candidate) ||
-        !allowed(candidate)
+        !isAllowedFile(candidate)
       ) {
         continue;
       }
@@ -491,16 +613,43 @@ function importedPaths(file, content) {
           break;
         }
       } catch {
-        // Try the next possible extension.
+        // Try the next extension.
       }
-    }
-
-    if (resolved.length >= 2) {
-      break;
     }
   }
 
-  return resolved;
+  return [...new Set(resolved)];
+}
+
+// ============================================================
+// CONTEXT BUILDER
+// ============================================================
+
+function appendWithinLimit(
+  output,
+  section,
+  maxChars = MAX_CONTEXT
+) {
+  const addition = `\n\n${section}`;
+  const remaining = maxChars - output.length;
+
+  if (remaining <= 0) {
+    return output;
+  }
+
+  if (addition.length <= remaining) {
+    return output + addition;
+  }
+
+  if (remaining > 120) {
+    return (
+      output +
+      addition.slice(0, remaining - 25) +
+      '\n[Context truncated]'
+    );
+  }
+
+  return output;
 }
 
 // ============================================================
@@ -514,10 +663,11 @@ function getRepositoryContext(prompt) {
     return '';
   }
 
-  const files = collect();
+  const files = collectFiles();
   const ranked = [];
 
-  // Search every eligible source file.
+  // Search every allowed source file.
+  // No source code is executed.
   for (const file of files) {
     const content = readSource(file);
 
@@ -526,7 +676,12 @@ function getRepositoryContext(prompt) {
     }
 
     const name = relative(file);
-    const value = score(name, content, terms);
+
+    const value = fileScore(
+      file,
+      content,
+      terms
+    );
 
     if (value > 0) {
       ranked.push({
@@ -544,14 +699,17 @@ function getRepositoryContext(prompt) {
 
   if (!ranked.length) {
     return [
-      'VANESSA REPOSITORY SEARCH:',
-      `No source matches for ${terms.join(', ')}.`,
+      'VANESSA REPOSITORY SEARCH',
+      `No source matches for: ${terms.join(', ')}.`,
       `Files scanned: ${files.length}.`,
     ].join('\n');
   }
 
-  // Retrieve the three most relevant files.
-  const primary = ranked.slice(0, 3);
+  // Retrieve the strongest matching files.
+  const primary = ranked.slice(
+    0,
+    MAX_PRIMARY_FILES
+  );
 
   const sections = [];
 
@@ -574,18 +732,18 @@ function getRepositoryContext(prompt) {
       redactSource(content),
       terms,
       filenameMatched,
-      1050
+      1450
     );
 
     sections.push([
       `SOURCE FILE: ${item.name}`,
       `RELEVANCE SCORE: ${item.score}`,
       `TOTAL LINES: ${content.split(/\r?\n/).length}`,
-      excerpt,
+      excerpt || '[No matching line excerpts found.]',
     ].join('\n'));
   }
 
-  // Follow relative imports from matching files.
+  // Follow imports into related handlers and services.
   let relatedCount = 0;
 
   for (const item of primary) {
@@ -613,63 +771,57 @@ function getRepositoryContext(prompt) {
         continue;
       }
 
+      const relatedTerms = termsFrom(
+        `${prompt} ${path.basename(imported)}`
+      );
+
       const excerpt = excerpts(
         redactSource(content),
-        terms,
+        relatedTerms,
         true,
-        420
+        500
       );
 
       sections.push([
         `RELATED IMPORTED FILE: ${relative(imported)}`,
         `IMPORTED BY: ${item.name}`,
         `TOTAL LINES: ${content.split(/\r?\n/).length}`,
-        excerpt,
+        excerpt || '[No matching excerpts found.]',
       ].join('\n'));
 
       relatedCount++;
 
-      if (relatedCount >= 2) {
+      if (relatedCount >= MAX_RELATED_FILES) {
         break;
       }
     }
 
-    if (relatedCount >= 2) {
+    if (relatedCount >= MAX_RELATED_FILES) {
       break;
     }
   }
 
-  // Build the response incrementally.
-  // Crucially, do not discard a result merely because
-  // the first source excerpt is larger than the limit.
-  const header = [
+  // Assemble context without discarding the first useful match.
+  let output = [
     'VANESSA REPOSITORY SEARCH',
     `READ-ONLY SNAPSHOT: ${ROOT}`,
     `SEARCH TERMS: ${terms.join(', ')}`,
     `FILES SCANNED: ${files.length}`,
     `MATCHING FILES: ${ranked.length}`,
     `PRIMARY FILES: ${primary.map(item => item.name).join(', ')}`,
-    'The following excerpts contain original source line numbers.',
+    'The following excerpts include original source line numbers.',
     'Use only supplied evidence. Do not assume unseen functions or behavior.',
   ].join('\n');
 
-  let output = header;
-
   for (const section of sections) {
-    const addition = `\n\n${section}`;
+    output = appendWithinLimit(
+      output,
+      section
+    );
 
-    if (output.length + addition.length <= MAX_CONTEXT) {
-      output += addition;
-      continue;
+    if (output.length >= MAX_CONTEXT) {
+      break;
     }
-
-    const remaining = MAX_CONTEXT - output.length;
-
-    if (remaining > 100) {
-      output += addition.slice(0, remaining);
-    }
-
-    break;
   }
 
   return output;
