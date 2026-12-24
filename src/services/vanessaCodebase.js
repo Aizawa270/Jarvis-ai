@@ -30,8 +30,9 @@ const ALLOWED_EXTENSIONS = new Set([
 
 const MAX_SEARCH_FILES = 500;
 const MAX_FILE_BYTES = 256 * 1024;
-const MAX_READ_BYTES = 5 * 1024;
+const MAX_READ_BYTES = 12 * 1024;
 const MAX_RESULTS = 5;
+const CONTEXT_LINES = 10;
 
 function redactSensitive(text) {
   return text
@@ -80,16 +81,11 @@ function resolveSafeFile(relativePath) {
     throw new Error('This file type is not accessible.');
   }
 
-  return {
-    realPath,
-    stat,
-  };
+  return { realPath, stat };
 }
 
 function collectFiles(directory, results, state) {
-  if (state.scanned >= MAX_SEARCH_FILES) {
-    return;
-  }
+  if (state.scanned >= MAX_SEARCH_FILES) return;
 
   let entries;
 
@@ -102,48 +98,51 @@ function collectFiles(directory, results, state) {
   }
 
   for (const entry of entries) {
-    if (state.scanned >= MAX_SEARCH_FILES) {
-      return;
-    }
+    if (state.scanned >= MAX_SEARCH_FILES) return;
+    if (entry.isSymbolicLink()) continue;
 
-    if (entry.isSymbolicLink()) {
-      continue;
-    }
+    const fullPath = path.join(directory, entry.name);
 
     if (entry.isDirectory()) {
-      if (SKIP_DIRS.has(entry.name)) {
-        continue;
-      }
-
-      collectFiles(
-        path.join(directory, entry.name),
-        results,
-        state
-      );
-
+      if (SKIP_DIRS.has(entry.name)) continue;
+      collectFiles(fullPath, results, state);
       continue;
     }
 
-    if (!entry.isFile()) {
-      continue;
-    }
+    if (!entry.isFile()) continue;
 
     if (
       entry.name === '.env' ||
       entry.name.startsWith('.env.')
-    ) {
-      continue;
-    }
+    ) continue;
 
     const extension = path.extname(entry.name).toLowerCase();
 
-    if (!ALLOWED_EXTENSIONS.has(extension)) {
-      continue;
-    }
+    if (!ALLOWED_EXTENSIONS.has(extension)) continue;
 
     state.scanned++;
-    results.push(path.join(directory, entry.name));
+    results.push(fullPath);
   }
+}
+
+function getLineContext(lines, lineNumber) {
+  const start = Math.max(0, lineNumber - CONTEXT_LINES - 1);
+  const end = Math.min(
+    lines.length,
+    lineNumber + CONTEXT_LINES
+  );
+
+  return {
+    start_line: start + 1,
+    end_line: end,
+    code: lines
+      .slice(start, end)
+      .map((line, index) => {
+        const number = start + index + 1;
+        return `${number}: ${redactSensitive(line).slice(0, 180)}`;
+      })
+      .join('\n'),
+  };
 }
 
 function searchVanessaCode(query) {
@@ -161,19 +160,15 @@ function searchVanessaCode(query) {
 
   collectFiles(ROOT, files, state);
 
-  const matches = [];
+  const results = [];
 
   for (const absolutePath of files) {
-    if (matches.length >= MAX_RESULTS) {
-      break;
-    }
+    if (results.length >= MAX_RESULTS) break;
 
     try {
       const stat = fs.statSync(absolutePath);
 
-      if (stat.size > MAX_FILE_BYTES) {
-        continue;
-      }
+      if (stat.size > MAX_FILE_BYTES) continue;
 
       const relativePath = path.relative(ROOT, absolutePath);
       const filenameMatch =
@@ -181,26 +176,25 @@ function searchVanessaCode(query) {
 
       const contents = fs.readFileSync(absolutePath, 'utf8');
       const lines = contents.split(/\r?\n/);
-      const matchingLines = [];
+      const matches = [];
 
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].toLowerCase().includes(normalized)) {
-          matchingLines.push({
+          matches.push({
             line: i + 1,
-            text: redactSensitive(lines[i].trim()).slice(0, 160),
+            text: redactSensitive(lines[i].trim()).slice(0, 180),
+            context: getLineContext(lines, i + 1),
           });
 
-          if (matchingLines.length >= 2) {
-            break;
-          }
+          if (matches.length >= 2) break;
         }
       }
 
-      if (filenameMatch || matchingLines.length > 0) {
-        matches.push({
+      if (filenameMatch || matches.length > 0) {
+        results.push({
           file: relativePath,
           filename_match: filenameMatch,
-          matches: matchingLines,
+          matches,
         });
       }
     } catch {
@@ -211,26 +205,59 @@ function searchVanessaCode(query) {
   return {
     query,
     files_scanned: state.scanned,
-    results: matches,
-    results_limited: matches.length >= MAX_RESULTS,
+    results,
+    results_limited: results.length >= MAX_RESULTS,
   };
 }
 
-function readVanessaFile(relativePath) {
+function readVanessaFile(relativePath, startLine, endLine) {
   const { realPath, stat } = resolveSafeFile(relativePath);
 
-  if (stat.size > MAX_READ_BYTES) {
-    throw new Error(
-      'File is larger than the 5 KB read limit. Search for the relevant function or section first.'
-    );
+  if (stat.size > MAX_FILE_BYTES) {
+    throw new Error('File exceeds the maximum permitted size.');
   }
 
   const contents = fs.readFileSync(realPath, 'utf8');
+  const lines = contents.split(/\r?\n/);
+
+  let selected;
+
+  if (startLine !== undefined || endLine !== undefined) {
+    const start = Number(startLine ?? 1);
+    const end = Number(endLine ?? start + 100);
+
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 1 ||
+      end < start ||
+      end - start > 120
+    ) {
+      throw new Error('Invalid line range. Maximum range is 120 lines.');
+    }
+
+    selected = lines.slice(start - 1, end);
+  } else {
+    selected = lines;
+  }
+
+  let output = selected
+    .map((line, index) => {
+      const number = startLine ? Number(startLine) + index : index + 1;
+      return `${number}: ${redactSensitive(line)}`;
+    })
+    .join('\n');
+
+  if (Buffer.byteLength(output, 'utf8') > MAX_READ_BYTES) {
+    throw new Error(
+      'Requested section exceeds the 12 KB output limit. Request a smaller line range.'
+    );
+  }
 
   return {
     file: path.relative(ROOT, realPath),
     size_bytes: stat.size,
-    content: redactSensitive(contents),
+    content: output,
   };
 }
 
