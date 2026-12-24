@@ -30,13 +30,16 @@ const ALLOWED_EXTENSIONS = new Set([
 
 const MAX_SEARCH_FILES = 500;
 const MAX_FILE_BYTES = 256 * 1024;
-const MAX_READ_BYTES = 48 * 1024;
-const MAX_RESULTS = 10;
+const MAX_READ_BYTES = 5 * 1024;
+const MAX_RESULTS = 5;
 
 function redactSensitive(text) {
   return text
     .replace(/\b\d{17,20}\b/g, '[DISCORD_ID_REDACTED]')
-    .replace(/\b(?:gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g, '[API_KEY_REDACTED]')
+    .replace(
+      /\b(?:gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g,
+      '[API_KEY_REDACTED]'
+    )
     .replace(
       /([\w.-]*(?:TOKEN|API_KEY|SECRET|PASSWORD)[\w.-]*\s*[:=]\s*)(["'`])([^"'`\r\n]+)\2/gi,
       '$1$2[REDACTED]$2'
@@ -139,7 +142,6 @@ function collectFiles(directory, results, state) {
     }
 
     state.scanned++;
-
     results.push(path.join(directory, entry.name));
   }
 }
@@ -154,7 +156,6 @@ function searchVanessaCode(query) {
   }
 
   const normalized = query.toLowerCase().trim();
-
   const files = [];
   const state = { scanned: 0 };
 
@@ -175,21 +176,21 @@ function searchVanessaCode(query) {
       }
 
       const relativePath = path.relative(ROOT, absolutePath);
-      const filenameMatch = relativePath.toLowerCase().includes(normalized);
+      const filenameMatch =
+        relativePath.toLowerCase().includes(normalized);
 
       const contents = fs.readFileSync(absolutePath, 'utf8');
       const lines = contents.split(/\r?\n/);
-
       const matchingLines = [];
 
       for (let i = 0; i < lines.length; i++) {
         if (lines[i].toLowerCase().includes(normalized)) {
           matchingLines.push({
             line: i + 1,
-            text: redactSensitive(lines[i].trim()).slice(0, 250),
+            text: redactSensitive(lines[i].trim()).slice(0, 160),
           });
 
-          if (matchingLines.length >= 3) {
+          if (matchingLines.length >= 2) {
             break;
           }
         }
@@ -220,7 +221,7 @@ function readVanessaFile(relativePath) {
 
   if (stat.size > MAX_READ_BYTES) {
     throw new Error(
-      'File is too large to read in one request.'
+      'File is larger than the 5 KB read limit. Search for the relevant function or section first.'
     );
   }
 
