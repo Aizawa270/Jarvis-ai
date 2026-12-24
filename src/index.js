@@ -1,4 +1,3 @@
-
 'use strict';
 
 require('dotenv').config();
@@ -66,8 +65,11 @@ function stopVoiceListening(guildId) {
   return true;
 }
 
+// Converts AI responses into cleaner text for Kokoro TTS.
 function prepareSpeechText(text) {
   let speech = String(text || '')
+    // Fix JARVIS pronunciation.
+    .replace(/\bJ[\s.]*A[\s.]*R[\s.]*V[\s.]*I[\s.]*S\b/gi, 'Jarvis')
     .replace(/```[\s\S]*?```/g, 'Code omitted.')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[*_~`>#]/g, '')
