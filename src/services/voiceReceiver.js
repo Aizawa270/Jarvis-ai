@@ -1,3 +1,4 @@
+
 'use strict';
 
 const Groq = require('groq-sdk');
@@ -15,6 +16,7 @@ function captureWav(opusStream, signal) {
     let stderr = '';
     let maxTimer = null;
     let totalBytes = 0;
+
     const chunks = [];
 
     const decoder = new prism.opus.Decoder({
@@ -56,6 +58,7 @@ function captureWav(opusStream, signal) {
       if (settled) return;
 
       settled = true;
+
       clearTimer();
       removeAbortListener();
 
@@ -110,7 +113,9 @@ function captureWav(opusStream, signal) {
       totalBytes += chunk.length;
 
       if (totalBytes > MAX_WAV_BYTES) {
-        fail(new Error('The captured audio exceeded the size limit.'));
+        fail(
+          new Error('The captured audio exceeded the size limit.')
+        );
         return;
       }
 
@@ -121,12 +126,15 @@ function captureWav(opusStream, signal) {
       if (settled) return;
 
       settled = true;
+
       clearTimer();
       removeAbortListener();
 
       if (code !== 0) {
         reject(
-          new Error(`FFmpeg exited with code ${code}: ${stderr.trim()}`)
+          new Error(
+            `FFmpeg exited with code ${code}: ${stderr.trim()}`
+          )
         );
         return;
       }
@@ -134,7 +142,10 @@ function captureWav(opusStream, signal) {
       const wavBuffer = Buffer.concat(chunks);
 
       if (wavBuffer.length < 1000) {
-        const error = new Error('No usable speech audio was captured.');
+        const error = new Error(
+          'No usable speech audio was captured.'
+        );
+
         error.code = 'NO_AUDIO';
         reject(error);
         return;
@@ -158,7 +169,7 @@ function captureWav(opusStream, signal) {
     opusStream.pipe(decoder);
     decoder.pipe(ffmpeg.stdin);
 
-    // Limit each captured utterance to 12 seconds.
+    // Limit each utterance to 12 seconds.
     maxTimer = setTimeout(() => {
       if (settled) return;
 
@@ -183,6 +194,7 @@ function startOwnerListening({
   connection,
   ownerId,
   onTranscript,
+  onSpeechStart,
   onError,
 }) {
   if (!connection) {
@@ -244,10 +256,14 @@ function startOwnerListening({
   async function processOwnerSpeech() {
     if (!active || processing) return;
 
+    // This lock covers capture and transcription only.
+    // It does NOT cover the AI response or TTS playback.
     processing = true;
 
     const controller = new AbortController();
     activeController = controller;
+
+    let transcript = '';
 
     try {
       const opusStream = connection.receiver.subscribe(ownerId, {
@@ -289,11 +305,7 @@ function startOwnerListening({
         return;
       }
 
-      const transcript = String(result?.text || '').trim();
-
-      if (transcript) {
-        await onTranscript(transcript);
-      }
+      transcript = String(result?.text || '').trim();
 
     } catch (error) {
       reportError(error);
@@ -306,11 +318,32 @@ function startOwnerListening({
       activeOpusStream = null;
       processing = false;
     }
+
+    // Deliver the transcript without holding the processing lock.
+    // This lets the receiver capture an interruption during playback.
+    if (active && transcript) {
+      Promise.resolve()
+        .then(() => onTranscript(transcript))
+        .catch(reportError);
+    }
   }
 
   function onSpeakingStart(speakingUserId) {
-    // Ignore every speaker except the configured owner.
-    if (!active || speakingUserId !== ownerId || processing) {
+    // Only the configured owner can trigger this listener.
+    if (!active || speakingUserId !== ownerId) {
+      return;
+    }
+
+    // Stop current JARVIS audio immediately when the owner speaks.
+    if (typeof onSpeechStart === 'function') {
+      try {
+        onSpeechStart();
+      } catch (error) {
+        reportError(error);
+      }
+    }
+
+    if (processing) {
       return;
     }
 
