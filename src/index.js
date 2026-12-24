@@ -1,4 +1,3 @@
-
 'use strict';
 
 require('dotenv').config();
@@ -21,6 +20,10 @@ const {
   clearConversation,
 } = require('./services/ai');
 
+const {
+  startOwnerListening,
+} = require('./services/voiceReceiver');
+
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const OWNER_ID = process.env.OWNER_ID;
 
@@ -31,6 +34,7 @@ if (!DISCORD_TOKEN || !OWNER_ID) {
 
 const busyUsers = new Set();
 const voiceConnections = new Map();
+const voiceListeningSessions = new Map();
 
 const client = new Client({
   intents: [
@@ -39,6 +43,17 @@ const client = new Client({
     GatewayIntentBits.GuildVoiceStates,
   ],
 });
+
+function stopVoiceListening(guildId) {
+  const session = voiceListeningSessions.get(guildId);
+
+  if (!session) return false;
+
+  voiceListeningSessions.delete(guildId);
+  session.stop();
+
+  return true;
+}
 
 client.once(Events.ClientReady, (readyClient) => {
   console.log('================================');
@@ -49,6 +64,31 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log('[JARVIS] Voice connection: Ready');
   console.log('[JARVIS] Owner-only mode: Enabled');
   console.log('================================');
+});
+
+// Automatically stop speech reception if the owner leaves
+// or changes voice channels.
+client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  if (oldState.id !== OWNER_ID) return;
+
+  if (
+    !oldState.channelId ||
+    oldState.channelId === newState.channelId
+  ) {
+    return;
+  }
+
+  const connection = voiceConnections.get(oldState.guild.id);
+
+  if (connection?.joinConfig.channelId !== oldState.channelId) {
+    return;
+  }
+
+  if (stopVoiceListening(oldState.guild.id)) {
+    console.log(
+      '[JARVIS] Voice recognition stopped because the owner left the channel.'
+    );
+  }
 });
 
 client.on(Events.MessageCreate, async (message) => {
@@ -123,6 +163,7 @@ client.on(Events.MessageCreate, async (message) => {
         return;
       }
 
+      stopVoiceListening(message.guild.id);
       existingConnection.destroy();
       voiceConnections.delete(message.guild.id);
     }
@@ -156,8 +197,9 @@ client.on(Events.MessageCreate, async (message) => {
         guildId: message.guild.id,
         adapterCreator: message.guild.voiceAdapterCreator,
 
-        // Listening is deliberately disabled for now.
-        selfDeaf: true,
+        // Required to receive voice packets.
+        // No user audio is subscribed to until @JARVIS listen.
+        selfDeaf: false,
         selfMute: false,
       });
 
@@ -173,6 +215,8 @@ client.on(Events.MessageCreate, async (message) => {
       connection.on(
         VoiceConnectionStatus.Destroyed,
         () => {
+          stopVoiceListening(message.guild.id);
+
           if (
             voiceConnections.get(message.guild.id) === connection
           ) {
@@ -188,7 +232,7 @@ client.on(Events.MessageCreate, async (message) => {
       );
 
       await message.reply({
-        content: `Connected to **${voiceChannel.name}**. Voice connection established.`,
+        content: `Connected to **${voiceChannel.name}**. Voice connection established. Use **@JARVIS listen** when you are ready for speech recognition.`,
         allowedMentions: {
           repliedUser: false,
         },
@@ -222,6 +266,159 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // ==========================================
+  // VOICE COMMAND: START LISTENING
+  // ==========================================
+
+  if (
+    command === 'listen' ||
+    command === 'start listening'
+  ) {
+    const connection = voiceConnections.get(message.guild.id);
+    const ownerVoiceChannel = message.member?.voice?.channel;
+
+    if (
+      !connection ||
+      connection.state.status === VoiceConnectionStatus.Destroyed
+    ) {
+      await message.reply({
+        content: 'I am not connected to a voice channel. Use **@JARVIS join** first.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+
+      return;
+    }
+
+    if (
+      !ownerVoiceChannel ||
+      connection.joinConfig.channelId !== ownerVoiceChannel.id
+    ) {
+      await message.reply({
+        content: 'Please join the same voice channel as me before activating listening.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+
+      return;
+    }
+
+    if (connection.state.status !== VoiceConnectionStatus.Ready) {
+      await message.reply({
+        content: 'My voice connection is not ready yet. Please try again in a moment.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+
+      return;
+    }
+
+    if (voiceListeningSessions.has(message.guild.id)) {
+      await message.reply({
+        content: 'Voice recognition is already active. Use **@JARVIS stop listening** to turn it off.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+
+      return;
+    }
+
+    try {
+      let listeningSession;
+
+      listeningSession = startOwnerListening({
+        connection,
+        ownerId: OWNER_ID,
+
+        onTranscript: async (transcript) => {
+          // Ignore results if listening was stopped during processing.
+          if (
+            voiceListeningSessions.get(message.guild.id) !== listeningSession
+          ) {
+            return;
+          }
+
+          const safeTranscript = transcript.length > 1700
+            ? transcript.slice(0, 1680) + '… [shortened]'
+            : transcript;
+
+          await message.channel.send({
+            content: `**Recognized speech:**\n${safeTranscript}`,
+            allowedMentions: {
+              parse: [],
+            },
+          });
+        },
+
+        onError: (error) => {
+          console.error(
+            '[JARVIS] Voice transcription error:',
+            error.message
+          );
+        },
+      });
+
+      voiceListeningSessions.set(
+        message.guild.id,
+        listeningSession
+      );
+
+      await message.reply({
+        content: 'Voice recognition is now active. I will process only your audio; other members’ speech will be ignored. Use **@JARVIS stop listening** when you are done.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+
+      console.log('[JARVIS] Owner voice recognition activated.');
+
+    } catch (error) {
+      console.error(
+        '[JARVIS] Could not activate voice recognition:',
+        error.message
+      );
+
+      await message.reply({
+        content: 'I could not start voice recognition. Check my configuration and PM2 logs.',
+        allowedMentions: {
+          repliedUser: false,
+        },
+      });
+    }
+
+    return;
+  }
+
+  // ==========================================
+  // VOICE COMMAND: STOP LISTENING
+  // ==========================================
+
+  if (
+    command === 'stop listening' ||
+    command === 'stop voice recognition'
+  ) {
+    const stopped = stopVoiceListening(message.guild.id);
+
+    await message.reply({
+      content: stopped
+        ? 'Voice recognition stopped. I am no longer subscribing to your audio.'
+        : 'Voice recognition is not active.',
+      allowedMentions: {
+        repliedUser: false,
+      },
+    });
+
+    if (stopped) {
+      console.log('[JARVIS] Owner voice recognition stopped.');
+    }
+
+    return;
+  }
+
+  // ==========================================
   // VOICE COMMAND: LEAVE
   // ==========================================
 
@@ -239,11 +436,12 @@ client.on(Events.MessageCreate, async (message) => {
       return;
     }
 
+    stopVoiceListening(message.guild.id);
     connection.destroy();
     voiceConnections.delete(message.guild.id);
 
     await message.reply({
-      content: 'Disconnected from the voice channel.',
+      content: 'Disconnected from the voice channel. Voice recognition has been stopped.',
       allowedMentions: {
         repliedUser: false,
       },
