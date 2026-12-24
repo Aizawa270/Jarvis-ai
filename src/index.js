@@ -1,3 +1,4 @@
+
 'use strict';
 
 require('dotenv').config();
@@ -76,17 +77,14 @@ function stopVoiceListening(guildId) {
 
   if (!session) return false;
 
-  // Invalidate any response currently being generated.
   voiceListeningSessions.delete(guildId);
   voiceResponseTokens.delete(guildId);
 
   voiceBusyGuilds.delete(guildId);
   voiceInterruptedGuilds.delete(guildId);
 
-  // Stop the receiver.
   session.stop();
 
-  // Stop playback as well.
   const connection = voiceConnections.get(guildId);
 
   if (connection) {
@@ -101,35 +99,106 @@ function stopVoiceListening(guildId) {
 // ==========================================
 
 function prepareSpeechText(text) {
-  let speech = String(text || '')
-    // Fix JARVIS pronunciation.
+  return String(text || '')
     .replace(/\bJ[\s.]*A[\s.]*R[\s.]*V[\s.]*I[\s.]*S\b/gi, 'Jarvis')
     .replace(/```[\s\S]*?```/g, 'Code omitted.')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/[*_~`>#]/g, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
 
-  const maxCharacters = 500;
+// ==========================================
+// SPLIT LONG SPEECH INTO TTS CHUNKS
+// ==========================================
 
-  if (speech.length <= maxCharacters) {
-    return speech;
+function splitSpeechText(text, maxCharacters = 450) {
+  const speech = prepareSpeechText(text);
+
+  if (!speech) return [];
+
+  const sentences =
+    speech.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [speech];
+
+  const chunks = [];
+  let current = '';
+
+  function flush() {
+    if (current.trim()) {
+      chunks.push(current.trim());
+    }
+
+    current = '';
   }
 
-  const shortened = speech.slice(0, maxCharacters);
+  function splitLongSentence(sentence) {
+    const words = sentence.split(/\s+/);
+    let piece = '';
 
-  // Prefer ending at a complete sentence.
-  const lastSentence = Math.max(
-    shortened.lastIndexOf('. '),
-    shortened.lastIndexOf('! '),
-    shortened.lastIndexOf('? ')
-  );
+    for (const word of words) {
+      // Handle an exceptionally long word without exceeding the limit.
+      if (word.length > maxCharacters) {
+        if (piece) {
+          chunks.push(piece);
+          piece = '';
+        }
 
-  if (lastSentence >= 250) {
-    return shortened.slice(0, lastSentence + 1).trim();
+        for (
+          let position = 0;
+          position < word.length;
+          position += maxCharacters
+        ) {
+          chunks.push(
+            word.slice(position, position + maxCharacters)
+          );
+        }
+
+        continue;
+      }
+
+      const candidate = piece
+        ? `${piece} ${word}`
+        : word;
+
+      if (candidate.length <= maxCharacters) {
+        piece = candidate;
+      } else {
+        if (piece) chunks.push(piece);
+        piece = word;
+      }
+    }
+
+    if (piece) {
+      chunks.push(piece);
+    }
   }
 
-  return shortened.slice(0, 497).trimEnd() + '...';
+  for (const sentence of sentences) {
+    const cleanSentence = sentence.trim();
+
+    if (!cleanSentence) continue;
+
+    if (cleanSentence.length > maxCharacters) {
+      flush();
+      splitLongSentence(cleanSentence);
+      continue;
+    }
+
+    const candidate = current
+      ? `${current} ${cleanSentence}`
+      : cleanSentence;
+
+    if (candidate.length <= maxCharacters) {
+      current = candidate;
+    } else {
+      flush();
+      current = cleanSentence;
+    }
+  }
+
+  flush();
+
+  return chunks;
 }
 
 function safeMessageText(text, limit = 1900) {
@@ -172,7 +241,8 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log('[JARVIS] Speech recognition: Groq Whisper');
   console.log('[JARVIS] Speech generation: Kokoro');
   console.log(`[JARVIS] TTS voice: ${process.env.TTS_VOICE || 'am_adam'}`);
-  console.log('[JARVIS] Discord voice playback: Enabled');
+  console.log('[JARVIS] TTS language: English');
+  console.log('[JARVIS] Long-response speech: Enabled');
   console.log('[JARVIS] Voice interruption: Enabled');
   console.log('[JARVIS] Owner-only mode: Enabled');
   console.log('================================');
@@ -182,7 +252,6 @@ client.once(Events.ClientReady, (readyClient) => {
 // OWNER VOICE STATE CHANGES
 // ==========================================
 
-// Stop recognition if the owner leaves or switches channels.
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   if (oldState.id !== OWNER_ID) return;
 
@@ -216,7 +285,6 @@ client.on(Events.MessageCreate, async (message) => {
   if (message.author.id !== OWNER_ID) return;
   if (!client.user) return;
 
-  // JARVIS only responds when mentioned.
   if (!message.mentions.users.has(client.user.id)) {
     return;
   }
@@ -461,14 +529,23 @@ client.on(Events.MessageCreate, async (message) => {
             return;
           }
 
-          // Interrupt active JARVIS playback immediately.
-          const stopped = stopPlayback(connection);
+          const hasActiveResponse =
+            voiceResponseTokens.has(guildId);
 
-          if (stopped) {
+          const stoppedPlayback = stopPlayback(connection);
+
+          if (hasActiveResponse || stoppedPlayback) {
+            // Cancel the old response, including any chunks
+            // that have not been generated or played yet.
+            if (hasActiveResponse) {
+              voiceResponseTokens.delete(guildId);
+              voiceBusyGuilds.delete(guildId);
+            }
+
             voiceInterruptedGuilds.add(guildId);
 
             console.log(
-              '[JARVIS] Owner interrupted voice playback.'
+              '[JARVIS] Owner interrupted voice response. Remaining speech cancelled.'
             );
           }
         },
@@ -484,7 +561,6 @@ client.on(Events.MessageCreate, async (message) => {
             return;
           }
 
-          // Check whether this transcript follows an interruption.
           const interrupted = voiceInterruptedGuilds.delete(guildId);
 
           if (
@@ -494,12 +570,10 @@ client.on(Events.MessageCreate, async (message) => {
             return;
           }
 
-          // An interrupted response must not block the new request.
           if (interrupted) {
             voiceBusyGuilds.delete(guildId);
           }
 
-          // Create a unique identity for this response.
           const responseToken = Symbol('voice-response');
 
           voiceResponseTokens.set(guildId, responseToken);
@@ -517,7 +591,6 @@ client.on(Events.MessageCreate, async (message) => {
           const recognized = safeMessageText(transcript, 1700);
 
           try {
-            // Display recognized speech in the text channel.
             await message.channel.send({
               content: `**Recognized speech:**\n${recognized}`,
               allowedMentions: {
@@ -559,8 +632,6 @@ client.on(Events.MessageCreate, async (message) => {
               );
 
             } finally {
-              // Release the AI lock once generation completes.
-              // Playback does not need to hold this lock.
               busyUsers.delete(OWNER_ID);
             }
 
@@ -570,7 +641,6 @@ client.on(Events.MessageCreate, async (message) => {
 
             const safeResponse = safeMessageText(response);
 
-            // Display the AI response in the text channel.
             await message.channel.send({
               content: `**JARVIS:**\n${safeResponse}`,
               allowedMentions: {
@@ -583,35 +653,76 @@ client.on(Events.MessageCreate, async (message) => {
             }
 
             // ==================================
-            // PREPARE SPEECH
+            // SPLIT FULL RESPONSE INTO CHUNKS
             // ==================================
 
-            const speechText = prepareSpeechText(response);
+            const speechChunks = splitSpeechText(response);
 
-            if (!speechText) {
+            if (!speechChunks.length) {
               console.log('[JARVIS] No text available for speech.');
               return;
             }
 
-            console.log('[JARVIS] Generating Adam voice.');
+            console.log(
+              `[JARVIS] Preparing ${speechChunks.length} speech chunk(s).`
+            );
 
-            const audio = await synthesizeSpeech(speechText);
+            // ==================================
+            // GENERATE AND PLAY EVERY CHUNK
+            // ==================================
 
-            // The owner may have stopped listening or disconnected.
-            if (!isCurrentResponse()) {
-              return;
+            for (
+              let index = 0;
+              index < speechChunks.length;
+              index++
+            ) {
+              if (!isCurrentResponse()) {
+                console.log('[JARVIS] Speech sequence cancelled.');
+                return;
+              }
+
+              const chunk = speechChunks[index];
+
+              console.log(
+                `[JARVIS] Generating Adam voice: ${index + 1}/${speechChunks.length}.`
+              );
+
+              const audio = await synthesizeSpeech(chunk);
+
+              // Check again because the owner may have interrupted
+              // while TTS was generating the audio.
+              if (!isCurrentResponse()) {
+                console.log(
+                  '[JARVIS] Generated audio discarded after interruption.'
+                );
+
+                return;
+              }
+
+              console.log(
+                `[JARVIS] Playing speech chunk ${index + 1}/${speechChunks.length}.`
+              );
+
+              const wasInterrupted = await playWav(
+                connection,
+                audio.buffer
+              );
+
+              if (wasInterrupted) {
+                console.log(
+                  '[JARVIS] Playback interrupted. Remaining chunks cancelled.'
+                );
+
+                return;
+              }
+
+              if (!isCurrentResponse()) {
+                console.log('[JARVIS] Speech sequence cancelled.');
+                return;
+              }
             }
 
-            // ==================================
-            // PLAY VOICE
-            // ==================================
-
-            console.log('[JARVIS] Playing Adam voice in Discord.');
-
-            await playWav(connection, audio.buffer);
-
-            // If the owner interrupted playback, playWav resolves
-            // immediately and the receiver can process the new request.
+            console.log('[JARVIS] Finished speaking the complete response.');
 
           } catch (error) {
             console.error(
@@ -629,8 +740,6 @@ client.on(Events.MessageCreate, async (message) => {
             }
 
           } finally {
-            // Only the response that owns this token can clear the lock.
-            // An older interrupted response cannot unlock a newer one.
             if (
               voiceResponseTokens.get(guildId) === responseToken
             ) {
