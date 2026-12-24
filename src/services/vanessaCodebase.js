@@ -32,11 +32,11 @@ const MAX_SEARCH_FILES = 500;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_READ_BYTES = 12 * 1024;
 const MAX_RESULTS = 5;
+const MAX_MATCHES_PER_FILE = 2;
 const CONTEXT_LINES = 10;
-const MAX_FUNCTION_LINES = 180;
 
 function redactSensitive(text) {
-  return text
+  return String(text)
     .replace(/\b\d{17,20}\b/g, '[DISCORD_ID_REDACTED]')
     .replace(
       /\b(?:gsk_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,})\b/g,
@@ -128,296 +128,429 @@ function collectFiles(directory, results, state) {
   }
 }
 
-/*
- * Skip a quoted string or template literal.
- * This prevents braces inside strings from confusing
- * the function-boundary scanner.
- */
-function skipQuoted(source, index, quote) {
-  let i = index + 1;
+function skipQuotedString(source, index) {
+  const quote = source[index];
+  let cursor = index + 1;
 
-  while (i < source.length) {
-    if (source[i] === '\\') {
-      i += 2;
+  while (cursor < source.length) {
+    if (source[cursor] === '\\') {
+      cursor += 2;
       continue;
     }
 
-    if (source[i] === quote) {
-      return i + 1;
+    if (source[cursor] === quote) {
+      return cursor + 1;
     }
 
-    i++;
+    cursor++;
   }
 
   return source.length;
 }
 
 function skipComment(source, index) {
-  if (source[index + 1] === '/') {
-    let i = index + 2;
-
-    while (
-      i < source.length &&
-      source[i] !== '\n'
-    ) {
-      i++;
-    }
-
-    return i;
+  if (source.startsWith('//', index)) {
+    const end = source.indexOf('\n', index + 2);
+    return end === -1 ? source.length : end + 1;
   }
 
-  if (source[index + 1] === '*') {
+  if (source.startsWith('/*', index)) {
     const end = source.indexOf('*/', index + 2);
-
-    return end === -1
-      ? source.length
-      : end + 2;
+    return end === -1 ? source.length : end + 2;
   }
 
   return index;
 }
 
-/*
- * Finds the matching closing delimiter for an opening
- * parenthesis, bracket or brace.
- */
-function findMatchingDelimiter(
-  source,
-  openIndex,
-  openChar,
-  closeChar
-) {
-  if (source[openIndex] !== openChar) return -1;
+function isRegexStart(source, index) {
+  const before = source.slice(
+    Math.max(0, index - 40),
+    index
+  ).trimEnd();
 
-  let depth = 0;
+  if (!before) return true;
 
-  for (let i = openIndex; i < source.length; i++) {
-    const char = source[i];
+  if (
+    /\b(?:return|case|throw|typeof|void|delete|yield|await)\s*$/.test(before)
+  ) {
+    return true;
+  }
 
-    if (
-      char === '"' ||
-      char === "'" ||
-      char === '`'
-    ) {
-      i = skipQuoted(source, i, char) - 1;
+  return '([{:;,=!?&|+-*%^~<>'.includes(
+    before[before.length - 1]
+  );
+}
+
+function skipRegexLiteral(source, index) {
+  let cursor = index + 1;
+  let inCharacterClass = false;
+
+  while (cursor < source.length) {
+    const char = source[cursor];
+
+    if (char === '\\') {
+      cursor += 2;
       continue;
     }
 
-    if (char === '/') {
-      const next = skipComment(source, i);
+    if (char === '[') inCharacterClass = true;
+    if (char === ']') inCharacterClass = false;
 
-      if (next !== i) {
-        i = next - 1;
-        continue;
+    if (char === '/' && !inCharacterClass) {
+      cursor++;
+
+      while (/[a-z]/i.test(source[cursor] || '')) {
+        cursor++;
       }
+
+      return cursor;
     }
 
-    if (char === openChar) {
-      depth++;
-    } else if (char === closeChar) {
+    if (char === '\n') return cursor;
+
+    cursor++;
+  }
+
+  return source.length;
+}
+
+function skipTrivia(source, index) {
+  let cursor = index;
+
+  while (cursor < source.length) {
+    if (/\s/.test(source[cursor])) {
+      cursor++;
+      continue;
+    }
+
+    const commentEnd = skipComment(source, cursor);
+
+    if (commentEnd !== cursor) {
+      cursor = commentEnd;
+      continue;
+    }
+
+    break;
+  }
+
+  return cursor;
+}
+
+function findMatchingDelimiter(
+  source,
+  start,
+  openChar,
+  closeChar
+) {
+  if (source[start] !== openChar) return -1;
+
+  let depth = 0;
+  let cursor = start;
+
+  while (cursor < source.length) {
+    const char = source[cursor];
+
+    if (char === "'" || char === '"' || char === '`') {
+      cursor = skipQuotedString(source, cursor);
+      continue;
+    }
+
+    const commentEnd = skipComment(source, cursor);
+
+    if (commentEnd !== cursor) {
+      cursor = commentEnd;
+      continue;
+    }
+
+    if (char === '/' && isRegexStart(source, cursor)) {
+      cursor = skipRegexLiteral(source, cursor);
+      continue;
+    }
+
+    if (char === openChar) depth++;
+
+    if (char === closeChar) {
       depth--;
 
       if (depth === 0) {
-        return i;
+        return cursor;
       }
     }
+
+    cursor++;
   }
 
   return -1;
 }
 
-function getLineNumber(source, position) {
-  return source.slice(0, position).split('\n').length;
-}
+function findTokenOutsideLiterals(source, token, start) {
+  let cursor = start;
 
-/*
- * Finds named function declarations/expressions and
- * block-bodied arrow functions.
- *
- * This is a lightweight source scanner, not a full
- * JavaScript parser. If it cannot establish boundaries,
- * the caller falls back to a short context excerpt.
- */
-function findFunctionRanges(source) {
-  const ranges = [];
-  const seen = new Set();
+  while (cursor < source.length) {
+    const char = source[cursor];
 
-  function addRange(name, start, openBrace, kind) {
-    const closeBrace = findMatchingDelimiter(
-      source,
-      openBrace,
-      '{',
-      '}'
-    );
+    if (char === "'" || char === '"' || char === '`') {
+      cursor = skipQuotedString(source, cursor);
+      continue;
+    }
 
-    if (closeBrace === -1) return;
+    const commentEnd = skipComment(source, cursor);
 
-    const key = `${start}:${closeBrace}`;
+    if (commentEnd !== cursor) {
+      cursor = commentEnd;
+      continue;
+    }
 
-    if (seen.has(key)) return;
-    seen.add(key);
+    if (char === '/' && isRegexStart(source, cursor)) {
+      cursor = skipRegexLiteral(source, cursor);
+      continue;
+    }
 
-    ranges.push({
-      name: name || null,
-      start,
-      end: closeBrace,
-      start_line: getLineNumber(source, start),
-      end_line: getLineNumber(source, closeBrace),
-      kind,
-    });
+    if (source.startsWith(token, cursor)) {
+      return cursor;
+    }
+
+    cursor++;
   }
 
-  // Named and anonymous function declarations/expressions.
-  const functionPattern =
-    /\bfunction\s*\*?\s*([A-Za-z_$][\w$]*)?\s*\(/g;
+  return -1;
+}
 
-  let match;
+function findFunctionDeclarationBody(source, start) {
+  const functionMatch = /\bfunction\b/.exec(
+    source.slice(start, start + 200)
+  );
 
-  while ((match = functionPattern.exec(source)) !== null) {
-    const openParen = source.indexOf(
-      '(',
-      match.index + match[0].indexOf('function')
-        + 'function'.length
-    );
+  if (!functionMatch) return -1;
 
-    if (openParen === -1) continue;
+  const functionIndex = start + functionMatch.index;
+  const openParen = source.indexOf('(', functionIndex);
 
+  if (openParen === -1) return -1;
+
+  const closeParen = findMatchingDelimiter(
+    source,
+    openParen,
+    '(',
+    ')'
+  );
+
+  if (closeParen === -1) return -1;
+
+  const bodyStart = skipTrivia(source, closeParen + 1);
+
+  return source[bodyStart] === '{' ? bodyStart : -1;
+}
+
+function findArrowBody(source, rightHandSide) {
+  let cursor = skipTrivia(source, rightHandSide);
+
+  if (source.startsWith('async ', cursor)) {
+    cursor = skipTrivia(source, cursor + 6);
+  }
+
+  if (source.startsWith('function', cursor)) {
+    return findFunctionDeclarationBody(source, cursor);
+  }
+
+  // Handles declarations such as:
+  // const fn = (arg) => { ... }
+  // const fn = async (arg) => { ... }
+  if (source[cursor] === '(') {
     const closeParen = findMatchingDelimiter(
       source,
-      openParen,
+      cursor,
       '(',
       ')'
     );
 
-    if (closeParen === -1) continue;
+    if (closeParen === -1) return -1;
 
-    let bodyIndex = closeParen + 1;
+    const arrow = skipTrivia(source, closeParen + 1);
 
-    while (/\s/.test(source[bodyIndex] || '')) {
-      bodyIndex++;
-    }
+    if (!source.startsWith('=>', arrow)) return -1;
 
-    if (source[bodyIndex] !== '{') continue;
+    const bodyStart = skipTrivia(source, arrow + 2);
 
-    addRange(
-      match[1] || null,
-      match.index,
-      bodyIndex,
-      'function'
-    );
+    return source[bodyStart] === '{' ? bodyStart : -1;
   }
 
-  // Block-bodied arrow functions.
-  const arrowPattern =
-    /(?:async\s+)?(?:\([^()]*\)|[A-Za-z_$][\w$]*)\s*=>\s*\{/g;
+  // Handles declarations such as:
+  // const fn = arg => { ... }
+  const identifier = /^[A-Za-z_$][\w$]*/.exec(
+    source.slice(cursor, cursor + 120)
+  );
 
-  while ((match = arrowPattern.exec(source)) !== null) {
-    const openBrace =
-      match.index + match[0].lastIndexOf('{');
+  if (identifier) {
+    const afterIdentifier = skipTrivia(
+      source,
+      cursor + identifier[0].length
+    );
 
-    const before = source.slice(
-      Math.max(0, match.index - 180),
+    if (source.startsWith('=>', afterIdentifier)) {
+      const bodyStart = skipTrivia(
+        source,
+        afterIdentifier + 2
+      );
+
+      return source[bodyStart] === '{' ? bodyStart : -1;
+    }
+  }
+
+  // Handles:
+  // const createTx = db.transaction(
+  //   (args) => { ... }
+  // );
+  if (/\.transaction\s*\(/.test(
+    source.slice(cursor, cursor + 100)
+  )) {
+    const arrow = findTokenOutsideLiterals(
+      source,
+      '=>',
+      cursor
+    );
+
+    if (arrow === -1) return -1;
+
+    const bodyStart = skipTrivia(source, arrow + 2);
+
+    return source[bodyStart] === '{' ? bodyStart : -1;
+  }
+
+  return -1;
+}
+
+function getStatementEnd(source, closingBrace) {
+  let cursor = skipTrivia(source, closingBrace + 1);
+
+  if (source[cursor] === ')') {
+    while (source[cursor] === ')') {
+      cursor++;
+      cursor = skipTrivia(source, cursor);
+    }
+  }
+
+  if (source[cursor] === ';') {
+    return cursor + 1;
+  }
+
+  return closingBrace + 1;
+}
+
+function getFunctionRanges(source) {
+  const ranges = [];
+
+  const declarationPattern =
+    /^[ \t]*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/gm;
+
+  const variablePattern =
+    /^[ \t]*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/gm;
+
+  function addFunction(name, start, bodyStart, isVariable) {
+    if (bodyStart === -1) return;
+
+    const closingBrace = findMatchingDelimiter(
+      source,
+      bodyStart,
+      '{',
+      '}'
+    );
+
+    if (closingBrace === -1) return;
+
+    const bodyEnd = closingBrace + 1;
+
+    const end = isVariable
+      ? getStatementEnd(source, closingBrace)
+      : bodyEnd;
+
+    ranges.push({
+      name,
+      start,
+      bodyStart,
+      bodyEnd,
+      end,
+    });
+  }
+
+  let match;
+
+  while ((match = declarationPattern.exec(source)) !== null) {
+    const bodyStart = findFunctionDeclarationBody(
+      source,
       match.index
     );
 
-    const assignment = before.match(
-      /(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?$/
-    );
-
-    const property = before.match(
-      /([A-Za-z_$][\w$]*)\s*:\s*$/
-    );
-
-    addRange(
-      assignment?.[1] || property?.[1] || null,
+    addFunction(
+      match[1],
       match.index,
-      openBrace,
-      'arrow'
+      bodyStart,
+      false
     );
   }
 
-  return ranges.sort((a, b) =>
-    a.start - b.start || b.end - a.end
-  );
+  while ((match = variablePattern.exec(source)) !== null) {
+    const declaration = match[0];
+    const equalsOffset = declaration.lastIndexOf('=');
+
+    const rightHandSide =
+      match.index + equalsOffset + 1;
+
+    const bodyStart = findArrowBody(
+      source,
+      rightHandSide
+    );
+
+    addFunction(
+      match[1],
+      match.index,
+      bodyStart,
+      true
+    );
+  }
+
+  return ranges;
 }
 
-function formatCode(lines, startLine) {
-  return lines
-    .map((line, index) => {
-      const number = startLine + index;
+function buildLineOffsets(source) {
+  const offsets = [0];
 
-      return `${number}: ${redactSensitive(line).slice(0, 220)}`;
+  for (let i = 0; i < source.length; i++) {
+    if (source[i] === '\n') {
+      offsets.push(i + 1);
+    }
+  }
+
+  return offsets;
+}
+
+function lineNumberAtOffset(offsets, offset) {
+  let low = 0;
+  let high = offsets.length - 1;
+
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+
+    if (offsets[middle] <= offset) {
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+
+  return high + 1;
+}
+
+function formatNumberedCode(code, firstLine) {
+  return code
+    .split(/\r?\n/)
+    .map((line, index) => {
+      return `${firstLine + index}: ${redactSensitive(line)}`;
     })
     .join('\n');
 }
 
-function getLineContext(
-  lines,
-  lineNumber,
-  functionRanges,
-  query
-) {
-  const normalizedQuery = String(query || '').toLowerCase();
-
-  const candidates = functionRanges.filter(range => {
-    const containsMatch =
-      lineNumber >= range.start_line &&
-      lineNumber <= range.end_line;
-
-    const nameMatches =
-      range.name &&
-      range.name.toLowerCase() === normalizedQuery;
-
-    return containsMatch || nameMatches;
-  });
-
-  // Prefer the smallest enclosing function.
-  candidates.sort((a, b) =>
-    (a.end - a.start) - (b.end - b.start)
-  );
-
-  const selected = candidates[0];
-
-  if (selected) {
-    const functionLineCount =
-      selected.end_line - selected.start_line + 1;
-
-    const functionSource = lines.slice(
-      selected.start_line - 1,
-      selected.end_line
-    );
-
-    const formatted = formatCode(
-      functionSource,
-      selected.start_line
-    );
-
-    if (
-      functionLineCount <= MAX_FUNCTION_LINES &&
-      Buffer.byteLength(formatted, 'utf8') <= MAX_READ_BYTES
-    ) {
-      return {
-        start_line: selected.start_line,
-        end_line: selected.end_line,
-        kind: 'complete_function',
-        function_name: selected.name,
-        code: formatted,
-      };
-    }
-
-    return {
-      start_line: selected.start_line,
-      end_line: selected.end_line,
-      kind: 'function_too_large',
-      function_name: selected.name,
-      code: [
-        `Function "${selected.name || 'anonymous'}" was identified,`,
-        'but it exceeds the automatic extraction limit.',
-        'Use readVanessaFile with a smaller line range.',
-      ].join('\n'),
-    };
-  }
-
+function getLineContext(lines, lineNumber) {
   const start = Math.max(
     0,
     lineNumber - CONTEXT_LINES - 1
@@ -429,14 +562,79 @@ function getLineContext(
   );
 
   return {
-    start_line: start + 1,
-    end_line: end,
     kind: 'local_context',
     function_name: null,
-    code: formatCode(
-      lines.slice(start, end),
-      start + 1
-    ),
+    start_line: start + 1,
+    end_line: end,
+    code: lines
+      .slice(start, end)
+      .map((line, index) => {
+        const number = start + index + 1;
+
+        return `${number}: ${redactSensitive(line).slice(0, 180)}`;
+      })
+      .join('\n'),
+  };
+}
+
+function getContextForMatch(
+  source,
+  lines,
+  offsets,
+  functionRanges,
+  lineIndex
+) {
+  const matchOffset = offsets[lineIndex];
+
+  const enclosing = functionRanges
+    .filter(fn =>
+      matchOffset >= fn.start &&
+      matchOffset < fn.bodyEnd
+    )
+    .sort((a, b) =>
+      (a.bodyEnd - a.start) -
+      (b.bodyEnd - b.start)
+    )[0];
+
+  if (!enclosing) {
+    return getLineContext(lines, lineIndex + 1);
+  }
+
+  const startLine = lineNumberAtOffset(
+    offsets,
+    enclosing.start
+  );
+
+  const endLine = lineNumberAtOffset(
+    offsets,
+    enclosing.end - 1
+  );
+
+  const code = source.slice(
+    enclosing.start,
+    enclosing.end
+  );
+
+  if (
+    Buffer.byteLength(code, 'utf8') > MAX_READ_BYTES
+  ) {
+    const local = getLineContext(lines, lineIndex + 1);
+
+    return {
+      ...local,
+      kind: 'function_too_large',
+      function_name: enclosing.name,
+      start_line: startLine,
+      end_line: endLine,
+    };
+  }
+
+  return {
+    kind: 'complete_function',
+    function_name: enclosing.name,
+    start_line: startLine,
+    end_line: endLine,
+    code: formatNumberedCode(code, startLine),
   };
 }
 
@@ -481,27 +679,35 @@ function searchVanessaCode(query) {
       );
 
       const lines = contents.split(/\r?\n/);
-      const functionRanges = findFunctionRanges(contents);
+      const offsets = buildLineOffsets(contents);
+      const functionRanges = getFunctionRanges(contents);
+
       const matches = [];
 
       for (let i = 0; i < lines.length; i++) {
         if (
-          lines[i].toLowerCase().includes(normalized)
+          !lines[i].toLowerCase().includes(normalized)
         ) {
-          matches.push({
-            line: i + 1,
-            text: redactSensitive(
-              lines[i].trim()
-            ).slice(0, 180),
-            context: getLineContext(
-              lines,
-              i + 1,
-              functionRanges,
-              normalized
-            ),
-          });
+          continue;
+        }
 
-          if (matches.length >= 2) break;
+        matches.push({
+          line: i + 1,
+          text: redactSensitive(
+            lines[i].trim()
+          ).slice(0, 180),
+
+          context: getContextForMatch(
+            contents,
+            lines,
+            offsets,
+            functionRanges,
+            i
+          ),
+        });
+
+        if (matches.length >= MAX_MATCHES_PER_FILE) {
+          break;
         }
       }
 
@@ -530,8 +736,7 @@ function readVanessaFile(
   startLine,
   endLine
 ) {
-  const { realPath, stat } =
-    resolveSafeFile(relativePath);
+  const { realPath, stat } = resolveSafeFile(relativePath);
 
   if (stat.size > MAX_FILE_BYTES) {
     throw new Error(
@@ -539,11 +744,7 @@ function readVanessaFile(
     );
   }
 
-  const contents = fs.readFileSync(
-    realPath,
-    'utf8'
-  );
-
+  const contents = fs.readFileSync(realPath, 'utf8');
   const lines = contents.split(/\r?\n/);
 
   let start = 1;
@@ -561,7 +762,8 @@ function readVanessaFile(
       !Number.isInteger(end) ||
       start < 1 ||
       end < start ||
-      end - start > 120
+      end - start > 120 ||
+      start > lines.length
     ) {
       throw new Error(
         'Invalid line range. Maximum range is 120 lines.'
@@ -571,11 +773,14 @@ function readVanessaFile(
 
   const selected = lines.slice(start - 1, end);
 
-  const output = formatCode(selected, start);
+  const output = selected
+    .map((line, index) => {
+      return `${start + index}: ${redactSensitive(line)}`;
+    })
+    .join('\n');
 
   if (
-    Buffer.byteLength(output, 'utf8') >
-    MAX_READ_BYTES
+    Buffer.byteLength(output, 'utf8') > MAX_READ_BYTES
   ) {
     throw new Error(
       'Requested section exceeds the 12 KB output limit. Request a smaller line range.'
@@ -585,8 +790,6 @@ function readVanessaFile(
   return {
     file: path.relative(ROOT, realPath),
     size_bytes: stat.size,
-    start_line: start,
-    end_line: Math.min(end, lines.length),
     content: output,
   };
 }
