@@ -1,535 +1,479 @@
+
 'use strict';
 
 const fs = require('node:fs');
 const path = require('node:path');
 
-const ROOT = path.resolve('/var/lib/jarvis/workspaces/vanessa-source');
-const EXTENSIONS = new Set(['.js', '.cjs', '.mjs', '.json', '.md', '.sql', '.py', '.sh', '.yml', '.yaml', '.txt', '.ts']);
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'data', 'logs', 'backups', 'coverage']);
+const ROOT = '/var/lib/jarvis/workspaces/vanessa-source';
 
+const ALLOWED_EXTENSIONS = new Set([
+  '.js', '.cjs', '.mjs', '.json', '.sql', '.md', '.ts'
+]);
+
+const SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'data',
+  'logs',
+  'backups',
+  'coverage',
+  '.cache'
+]);
+
+const BLOCKED_NAMES = /^(?:\.env(?:\..*)?|secrets?|credentials?|id_rsa|id_ed25519)$/i;
+const BLOCKED_PATH_PARTS =
+  /(?:^|[\\/])(?:secrets?|credentials?|private|logs?|backups?|node_modules|\.git|data)(?:[\\/]|$)/i;
+
+const MAX_FILES = 1000;
 const MAX_FILE_BYTES = 300 * 1024;
-const MAX_FILES = 900;
-const MAX_TARGET_CHARS = 14000;
-const MAX_CONTEXT_CHARS = 20500;
-const MAX_IMPORTS = 3;
-const MAX_IMPORT_CHARS = 1250;
-const MAX_IMPORT_TOTAL = 3600;
+const MAX_TARGET_CONTEXT = 6800;
+const MAX_DEPENDENCY_CONTEXT = 3000;
+const MAX_TOTAL_CONTEXT = 10800;
+const MAX_DEPENDENCIES = 4;
+const MAX_DEPENDENCY_CHARS = 900;
 
-function insideRoot(file) {
-  const resolved = path.resolve(file);
-  return resolved === ROOT || resolved.startsWith(`${ROOT}${path.sep}`);
+function isAllowedFile(relativePath) {
+  const normalized = relativePath.replace(/\\/g, '/');
+  const basename = path.posix.basename(normalized);
+
+  if (BLOCKED_PATH_PARTS.test(normalized)) return false;
+  if (BLOCKED_NAMES.test(basename)) return false;
+
+  return ALLOWED_EXTENSIONS.has(path.extname(basename).toLowerCase());
 }
 
-function relative(file) {
-  return path.relative(ROOT, file).split(path.sep).join('/');
-}
+function getSourceFiles() {
+  const results = [];
 
-function isAllowed(file) {
-  const base = path.basename(file).toLowerCase();
+  function walk(directory) {
+    if (results.length >= MAX_FILES) return;
 
-  return EXTENSIONS.has(path.extname(file).toLowerCase()) &&
-    base !== '.env' &&
-    !base.startsWith('.env.') &&
-    !/\.(?:sqlite|sqlite3|db|pem|key|p12|pfx|log|bak|zip|gz)$/i.test(base);
-}
-
-function safeFile(candidate) {
-  try {
-    const absolute = path.resolve(candidate);
-
-    if (!insideRoot(absolute) || !isAllowed(absolute)) {
-      return null;
-    }
-
-    const stat = fs.lstatSync(absolute);
-
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      return null;
-    }
-
-    const real = fs.realpathSync(absolute);
-
-    return insideRoot(real) && isAllowed(real)
-      ? real
-      : null;
-  } catch {
-    return null;
-  }
-}
-
-function redact(source) {
-  let text = String(source);
-
-  text = text.replace(
-    /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
-    '[REDACTED_PRIVATE_KEY]'
-  );
-
-  text = text.replace(
-    /((?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|password|passwd|secret|private[_-]?key|discord[_-]?token)\s*[:=]\s*)(['"`])([^'"`\r\n]+)\2/gi,
-    '$1$2[REDACTED]$2'
-  );
-
-  text = text.replace(
-    /\bmfa\.[\w-]{20,}/g,
-    '[REDACTED_TOKEN]'
-  );
-
-  text = text.replace(
-    /\b[\w-]{23,}\.[\w-]{6,}\.[\w-]{20,}\b/g,
-    '[REDACTED_TOKEN]'
-  );
-
-  return text;
-}
-
-function readText(file) {
-  const safe = safeFile(file);
-
-  if (!safe) {
-    return {
-      ok: false,
-      message: 'File is missing, outside the snapshot, or not a permitted regular source file.',
-    };
-  }
-
-  try {
-    const stat = fs.statSync(safe);
-
-    if (stat.size > MAX_FILE_BYTES) {
-      return {
-        ok: false,
-        message: `File exceeds the ${MAX_FILE_BYTES}-byte read limit.`,
-      };
-    }
-
-    return {
-      ok: true,
-      text: redact(fs.readFileSync(safe, 'utf8')),
-      bytes: stat.size,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      message: error.message,
-    };
-  }
-}
-
-function extractPath(prompt) {
-  const ext = [...EXTENSIONS]
-    .map(item => item.slice(1))
-    .join('|');
-
-  const regex = new RegExp(
-    `(?:/var/lib/jarvis/workspaces/vanessa-source/)?(?:[A-Za-z0-9_.@-]+/)*[A-Za-z0-9_.@-]+\\.(?:${ext})\\b`,
-    'gi'
-  );
-
-  const matches = [...String(prompt).matchAll(regex)];
-
-  return matches.length
-    ? matches[matches.length - 1][0]
-    : null;
-}
-
-function extractRange(prompt) {
-  const match = String(prompt).match(
-    /\blines?\s+(\d+)\s*(?:-|–|—|to|through)\s*(\d+)\b/i
-  );
-
-  if (!match) return null;
-
-  const start = Number(match[1]);
-  const end = Number(match[2]);
-
-  return Number.isSafeInteger(start) &&
-    Number.isSafeInteger(end) &&
-    start >= 1 &&
-    end >= start
-      ? { start, end }
-      : null;
-}
-
-function walkFiles() {
-  const result = {
-    files: [],
-    errors: [],
-  };
-
-  function walk(dir) {
     let entries;
 
     try {
-      entries = fs.readdirSync(dir, {
-        withFileTypes: true,
-      });
-    } catch (error) {
-      result.errors.push(`${relative(dir)}: ${error.message}`);
+      entries = fs.readdirSync(directory, { withFileTypes: true });
+    } catch {
       return;
     }
 
     for (const entry of entries) {
-      if (result.files.length >= MAX_FILES) return;
+      if (results.length >= MAX_FILES) break;
+
+      const absolutePath = path.join(directory, entry.name);
+
+      // Never follow symlinks from the source snapshot.
       if (entry.isSymbolicLink()) continue;
 
-      const full = path.join(dir, entry.name);
-
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) {
-          walk(full);
-        }
-      } else if (entry.isFile() && isAllowed(full)) {
-        result.files.push(full);
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(absolutePath);
+        continue;
       }
+
+      if (!entry.isFile()) continue;
+
+      const relativePath = path.relative(ROOT, absolutePath);
+
+      if (!isAllowedFile(relativePath)) continue;
+
+      try {
+        const stat = fs.statSync(absolutePath);
+        if (stat.size > MAX_FILE_BYTES) continue;
+      } catch {
+        continue;
+      }
+
+      results.push(relativePath.split(path.sep).join('/'));
     }
   }
 
   walk(ROOT);
-  return result;
+  return results.sort();
 }
 
-function resolveTarget(requested) {
-  let value = String(requested)
-    .replace(/\\/g, '/')
-    .replace(/^['"`]|['"`]$/g, '');
+function safeRead(relativePath) {
+  const normalized = relativePath.replace(/\\/g, '/');
 
-  const rootPrefix = `${ROOT.split(path.sep).join('/')}/`;
-
-  if (value.startsWith(rootPrefix)) {
-    value = value.slice(rootPrefix.length);
-  } else if (path.isAbsolute(value)) {
-    return {
-      ok: false,
-      message: 'That path is outside the approved Vanessa snapshot.',
-    };
+  if (
+    !normalized ||
+    path.isAbsolute(normalized) ||
+    normalized.split('/').includes('..') ||
+    !isAllowedFile(normalized)
+  ) {
+    throw new Error('That source path is not allowed.');
   }
 
-  value = value
-    .replace(/^\.\//, '')
-    .replace(/^vanessa-source\//i, '')
-    .replace(/^vanessa\//i, '');
+  const absolutePath = path.resolve(ROOT, normalized);
+  const relativeCheck = path.relative(ROOT, absolutePath);
 
-  const candidate = path.resolve(ROOT, value);
-
-  if (!insideRoot(candidate)) {
-    return {
-      ok: false,
-      message: 'That path resolves outside the approved Vanessa snapshot.',
-    };
+  if (
+    relativeCheck.startsWith('..') ||
+    path.isAbsolute(relativeCheck)
+  ) {
+    throw new Error('The requested path is outside the Vanessa snapshot.');
   }
 
-  const direct = safeFile(candidate);
+  const stat = fs.lstatSync(absolutePath);
 
-  if (direct) {
-    return {
-      ok: true,
-      file: direct,
-    };
+  if (!stat.isFile() || stat.isSymbolicLink()) {
+    throw new Error('The requested source is not a regular file.');
   }
 
-  const listing = walkFiles();
-  const normalized = value.toLowerCase();
+  if (stat.size > MAX_FILE_BYTES) {
+    throw new Error('The requested file exceeds the safe reading limit.');
+  }
 
-  const matches = listing.files.filter(file =>
-    value.includes('/')
-      ? relative(file).toLowerCase() === normalized
-      : path.basename(file).toLowerCase() === normalized
-  );
+  const realPath = fs.realpathSync(absolutePath);
+  const realRelative = path.relative(ROOT, realPath);
+
+  if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+    throw new Error('The requested file resolves outside the snapshot.');
+  }
+
+  return fs.readFileSync(realPath, 'utf8');
+}
+
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function findPathMentions(prompt) {
+  const matches = [];
+  const pattern =
+    /(?:^|[\s"'`(])((?:\.{1,2}[\\/])?[A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.(?:js|cjs|mjs|json|sql|md|ts))(?=$|[\s"'`),;:])/gi;
+
+  for (const match of prompt.matchAll(pattern)) {
+    matches.push(match[1].replace(/\\/g, '/'));
+  }
+
+  return [...new Set(matches)];
+}
+
+function resolveRequestedFile(prompt, files) {
+  const pathMentions = findPathMentions(prompt);
+
+  for (const mention of pathMentions) {
+    let candidate = mention.replace(/^\.?\//, '');
+
+    // Allow a snapshot directory prefix, but never an absolute filesystem path.
+    candidate = candidate.replace(/^vanessa-source\//i, '');
+
+    if (files.includes(candidate)) {
+      return { file: candidate };
+    }
+  }
+
+  const reviewIntent =
+    /\b(review|inspect|analyse|analyze|audit|explain|read|open|show|trace|debug|check|look at|how does|what does)\b/i
+      .test(prompt);
+
+  if (!reviewIntent) return { file: null };
+
+  const matches = [];
+
+  for (const file of files) {
+    const basename = path.posix.basename(file);
+    const stem = basename.replace(/\.[^.]+$/, '');
+
+    // Avoid matching very short names such as "p.js" or "id.js".
+    if (stem.length < 3) continue;
+
+    const expression = new RegExp(`\\b${escapeRegex(stem)}\\b`, 'i');
+
+    if (expression.test(prompt)) {
+      matches.push(file);
+    }
+  }
 
   if (matches.length === 1) {
-    return {
-      ok: true,
-      file: matches[0],
-    };
+    return { file: matches[0] };
   }
 
   if (matches.length > 1) {
+    return { ambiguous: matches.slice(0, 10) };
+  }
+
+  return { file: null };
+}
+
+function getRequestedLineRange(prompt, totalLines) {
+  const match = prompt.match(
+    /\b(?:lines?|line range)\s*(\d+)\s*(?:-|to)\s*(\d+)\b/i
+  );
+
+  if (!match) return null;
+
+  let start = Number(match[1]);
+  let end = Number(match[2]);
+
+  if (
+    !Number.isSafeInteger(start) ||
+    !Number.isSafeInteger(end) ||
+    start < 1 ||
+    end < start
+  ) {
+    return null;
+  }
+
+  start = Math.min(start, totalLines);
+  end = Math.min(end, totalLines);
+
+  return { start, end };
+}
+
+function numberedLines(lines, startIndex, endIndex) {
+  const output = [];
+
+  for (let index = startIndex; index < endIndex; index++) {
+    output.push(
+      `${String(index + 1).padStart(4, '0')} | ${lines[index]}`
+    );
+  }
+
+  return output.join('\n');
+}
+
+function makeTargetContext(source, prompt) {
+  const lines = source.split(/\r?\n/);
+  const requestedRange = getRequestedLineRange(prompt, lines.length);
+
+  if (requestedRange) {
+    const excerpt = numberedLines(
+      lines,
+      requestedRange.start - 1,
+      requestedRange.end
+    );
+
     return {
-      ok: false,
-      message: `The filename “${value}” is ambiguous. Use its full relative path.`,
-      matches: matches.slice(0, 12).map(relative),
+      text: excerpt,
+      complete: requestedRange.start === 1 &&
+        requestedRange.end === lines.length,
+      lineCount: lines.length,
+      includedRange: `${requestedRange.start}-${requestedRange.end}`
     };
   }
 
-  const scanNote = listing.errors.length
-    ? ' Some snapshot directories could not be read.'
+  const complete = numberedLines(lines, 0, lines.length);
+
+  if (complete.length <= MAX_TARGET_CONTEXT) {
+    return {
+      text: complete,
+      complete: true,
+      lineCount: lines.length,
+      includedRange: `1-${lines.length}`
+    };
+  }
+
+  // For large files, show the beginning and end, clearly marked as partial.
+  const headCount = Math.min(65, lines.length);
+  const tailCount = Math.min(25, Math.max(0, lines.length - headCount));
+
+  let head = numberedLines(lines, 0, headCount);
+  let tail = tailCount
+    ? numberedLines(lines, lines.length - tailCount, lines.length)
     : '';
 
+  const marker =
+    `\n[PARTIAL FILE: ${lines.length} lines total. ` +
+    'The omitted middle section has not been reviewed. ' +
+    'Request a specific line range to inspect it.]\n';
+
+  while (
+    head.length + marker.length + tail.length > MAX_TARGET_CONTEXT &&
+    tailCount > 5
+  ) {
+    tailCount -= 2;
+    tail = numberedLines(
+      lines,
+      lines.length - tailCount,
+      lines.length
+    );
+  }
+
   return {
-    ok: false,
-    message: `I couldn't find “${value}” in the current Vanessa source snapshot.${scanNote}`,
+    text: `${head}${marker}${tail}`,
+    complete: false,
+    lineCount: lines.length,
+    includedRange: `1-${headCount} and ${lines.length - tailCount + 1}-${lines.length}`
   };
 }
 
-function numbered(source, start = 1) {
-  return String(source)
-    .split(/\r?\n/)
-    .map((line, index) =>
-      `${String(start + index).padStart(4, ' ')} | ${line}`
-    )
-    .join('\n');
+function findRelativeImports(source) {
+  const imports = new Set();
+
+  const patterns = [
+    /\brequire\s*\(\s*['"](\.{1,2}\/[^'"]+)['"]\s*\)/g,
+    /\bfrom\s*['"](\.{1,2}\/[^'"]+)['"]/g,
+    /\bimport\s*['"](\.{1,2}\/[^'"]+)['"]/g
+  ];
+
+  for (const pattern of patterns) {
+    for (const match of source.matchAll(pattern)) {
+      imports.add(match[1]);
+    }
+  }
+
+  return [...imports];
 }
 
-function resolveImport(request, fromFile) {
-  if (!request.startsWith('.')) return null;
-
-  const base = path.resolve(
-    path.dirname(fromFile),
-    request
+function resolveLocalImport(importPath, fromFile, files) {
+  const base = path.posix.normalize(
+    path.posix.join(path.posix.dirname(fromFile), importPath)
   );
 
-  if (!insideRoot(base)) return null;
+  if (base.startsWith('../') || base === '..') return null;
 
   const candidates = [
     base,
-    ...[...EXTENSIONS].map(ext => `${base}${ext}`),
-    ...[...EXTENSIONS].map(ext =>
-      path.join(base, `index${ext}`)
-    ),
+    `${base}.js`,
+    `${base}.cjs`,
+    `${base}.mjs`,
+    `${base}.json`,
+    `${base}.ts`,
+    `${base}/index.js`,
+    `${base}/index.cjs`,
+    `${base}/index.mjs`
   ];
 
-  for (const candidate of candidates) {
-    const found = safeFile(candidate);
-    if (found) return found;
-  }
-
-  return null;
+  return candidates.find(candidate => files.includes(candidate)) || null;
 }
 
-function localImports(source, fromFile) {
-  const patterns = [
-    /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
-    /\bfrom\s*['"]([^'"]+)['"]/g,
-    /\bimport\s*['"]([^'"]+)['"]/g,
-  ];
+function makeDependencyExcerpt(source, maxChars) {
+  const lines = source.split(/\r?\n/);
+  const wholeFile = numberedLines(lines, 0, lines.length);
 
-  const found = new Map();
+  if (wholeFile.length <= maxChars) return wholeFile;
 
-  for (const pattern of patterns) {
-    let match;
+  const headCount = Math.min(28, lines.length);
+  const tailCount = Math.min(12, Math.max(0, lines.length - headCount));
 
-    while ((match = pattern.exec(source))) {
-      const request = match[1];
+  const head = numberedLines(lines, 0, headCount);
+  const tail = tailCount
+    ? numberedLines(lines, lines.length - tailCount, lines.length)
+    : '';
 
-      if (!request.startsWith('.')) continue;
+  return (
+    `${head}\n[DEPENDENCY EXCERPT: middle lines omitted]\n${tail}`
+  ).slice(0, maxChars);
+}
 
-      const file = resolveImport(request, fromFile);
+function makeDependencyContext(targetFile, targetSource, files) {
+  const imports = findRelativeImports(targetSource);
+  const dependencies = [];
 
-      if (file && file !== fromFile) {
-        found.set(file, request);
-      }
+  for (const importPath of imports) {
+    if (dependencies.length >= MAX_DEPENDENCIES) break;
+
+    const resolved = resolveLocalImport(importPath, targetFile, files);
+
+    if (!resolved || resolved === targetFile) continue;
+    if (dependencies.some(item => item.file === resolved)) continue;
+
+    try {
+      const source = safeRead(resolved);
+
+      dependencies.push({
+        file: resolved,
+        source
+      });
+    } catch {
+      // An unavailable dependency is reported by omission, not guessed.
     }
   }
 
-  return [...found.entries()].map(([file, request]) => ({
-    file,
-    request,
-  }));
-}
+  let output = '';
+  let remaining = MAX_DEPENDENCY_CONTEXT;
 
-function dependencyExcerpt(text, limit) {
-  if (text.length <= limit) {
-    return numbered(text);
+  for (const dependency of dependencies) {
+    if (remaining <= 200) break;
+
+    const excerpt = makeDependencyExcerpt(
+      dependency.source,
+      Math.min(MAX_DEPENDENCY_CHARS, remaining - 100)
+    );
+
+    const section =
+      `\n\n--- RELATED FILE: ${dependency.file} ---\n${excerpt}`;
+
+    if (section.length > remaining) continue;
+
+    output += section;
+    remaining -= section.length;
   }
 
-  const lines = text.split(/\r?\n/);
-  const indexes = new Set();
-
-  for (let i = 0; i < lines.length; i++) {
-    if (/\b(module\.exports|exports\.|export\s|function\s|class\s)/.test(lines[i])) {
-      for (
-        let j = Math.max(0, i - 2);
-        j <= Math.min(lines.length - 1, i + 5);
-        j++
-      ) {
-        indexes.add(j);
-      }
-    }
-  }
-
-  const out = [];
-  let used = 0;
-
-  for (const index of [...indexes].sort((a, b) => a - b)) {
-    const line = `${index + 1} | ${lines[index]}`;
-
-    if (used + line.length + 1 > limit) break;
-
-    out.push(line);
-    used += line.length + 1;
-  }
-
-  return `${out.join('\n')}\n[Dependency excerpt is partial; full file not supplied.]`;
+  return output;
 }
 
 function getExactVanessaFileContext(prompt) {
-  const requested = extractPath(prompt);
-
-  if (!requested) return null;
-
   try {
-    if (!fs.statSync(ROOT).isDirectory()) {
-      return {
-        ok: false,
-        userMessage: 'Vanessa’s source snapshot is not a directory.',
-      };
+    if (typeof prompt !== 'string' || !prompt.trim()) return '';
+
+    if (!fs.existsSync(ROOT)) {
+      return '[VANESSA SOURCE ERROR: The read-only source snapshot is unavailable.]';
     }
+
+    const files = getSourceFiles();
+
+    if (!files.length) {
+      return '[VANESSA SOURCE ERROR: No readable source files were found in the snapshot.]';
+    }
+
+    const selection = resolveRequestedFile(prompt, files);
+
+    if (selection.ambiguous) {
+      return [
+        '[VANESSA FILE SELECTION: More than one file matches the requested name.]',
+        'Ask the user which file they mean. Do not choose one automatically.',
+        ...selection.ambiguous.map(file => `- ${file}`)
+      ].join('\n');
+    }
+
+    if (!selection.file) return '';
+
+    const targetFile = selection.file;
+    const targetSource = safeRead(targetFile);
+    const target = makeTargetContext(targetSource, prompt);
+
+    const dependencies = makeDependencyContext(
+      targetFile,
+      targetSource,
+      files
+    );
+
+    const snapshotNotice =
+      'Source: protected, read-only Vanessa snapshot. ' +
+      'This is not the live Vanessa filesystem.';
+
+    const completenessNotice = target.complete
+      ? `Target file supplied in full (${target.lineCount} lines).`
+      : `Target file is PARTIAL (${target.lineCount} lines total; supplied lines ${target.includedRange}). Do not claim a complete review.`;
+
+    let output = [
+      '[VANESSA EXACT-FILE REVIEW CONTEXT]',
+      snapshotNotice,
+      `Target: ${targetFile}`,
+      completenessNotice,
+      '',
+      `--- TARGET FILE: ${targetFile} ---`,
+      target.text,
+      dependencies
+    ].join('\n');
+
+    if (output.length > MAX_TOTAL_CONTEXT) {
+      output = output.slice(0, MAX_TOTAL_CONTEXT) +
+        '\n[Context size limit reached. Some related source may be omitted.]';
+    }
+
+    return output;
   } catch (error) {
-    return {
-      ok: false,
-      userMessage: `Vanessa’s read-only source snapshot is unavailable: ${error.message}`,
-    };
-  }
-
-  const resolution = resolveTarget(requested);
-
-  if (!resolution.ok) {
-    const suggestions = resolution.matches
-      ?.map(file => `- ${file}`)
-      .join('\n');
-
-    return {
-      ok: false,
-      userMessage: `${resolution.message}${suggestions ? `\n${suggestions}` : ''}`,
-    };
-  }
-
-  const file = resolution.file;
-  const read = readText(file);
-
-  if (!read.ok) {
-    return {
-      ok: false,
-      userMessage: `I found **${relative(file)}**, but couldn't read it safely: ${read.message}`,
-    };
-  }
-
-  const allLines = read.text.split(/\r?\n/);
-  const range = extractRange(prompt);
-
-  let source = read.text;
-  let firstLine = 1;
-  let complete = true;
-
-  if (range) {
-    if (range.end > allLines.length) {
-      return {
-        ok: false,
-        userMessage: `That range ends at line ${range.end}, but **${relative(file)}** has only ${allLines.length} lines.`,
-      };
-    }
-
-    if (range.end - range.start + 1 > 250) {
-      return {
-        ok: false,
-        userMessage: 'A single line-range review is limited to 250 lines. Split it into smaller ranges.',
-      };
-    }
-
-    source = allLines
-      .slice(range.start - 1, range.end)
-      .join('\n');
-
-    firstLine = range.start;
-    complete = false;
-  } else if (source.length > MAX_TARGET_CHARS) {
-    return {
-      ok: false,
-      userMessage: `I found **${relative(file)}**, but it is too large for a complete review in one request. Ask for a range, such as “Review Vanessa’s ${relative(file)} lines 1-150”. I won't pretend a truncated review is complete.`,
-    };
-  }
-
-  if (source.length > MAX_TARGET_CHARS) {
-    return {
-      ok: false,
-      userMessage: 'That line range is too large. Split it into smaller ranges.',
-    };
-  }
-
-  const imports = localImports(read.text, file);
-
-  const sections = [
-    [
-      'VANESSA EXACT-FILE REVIEW CONTEXT',
-      `REQUESTED FILE: ${relative(file)}`,
-      `TARGET STATUS: ${complete ? 'COMPLETE — every line of the requested file is included.' : `PARTIAL — lines ${range.start}-${range.end} only.`}`,
-      `FILE TOTAL LINES: ${allLines.length}`,
-      `FILE SIZE: ${read.bytes} bytes`,
-      `LOCAL IMPORTS FOUND: ${imports.length}`,
-      'Line numbers are original one-based source line numbers.',
-      'Imported dependency excerpts are supplementary and may be partial.',
-    ].join('\n'),
-
-    `${complete ? 'COMPLETE TARGET FILE' : 'REQUESTED FILE RANGE'}: ${relative(file)}\n${numbered(source, firstLine)}`,
-  ];
-
-  if (imports.length) {
-    const visibleImports = imports.slice(0, 20);
-
-    const more = imports.length > visibleImports.length
-      ? `\n- ... and ${imports.length - visibleImports.length} more local imports`
-      : '';
-
-    sections.push(
-      `LOCAL IMPORT PATHS:\n${visibleImports.map(item =>
-        `- ${item.request} -> ${relative(item.file)}`
-      ).join('\n')}${more}`
+    return (
+      '[VANESSA SOURCE ERROR: Exact-file retrieval failed. ' +
+      `${error.message || 'Unknown error'} ` +
+      'Do not guess what the file contains.]'
     );
   }
-
-  let dependencyChars = 0;
-
-  for (const item of imports.slice(0, MAX_IMPORTS)) {
-    if (dependencyChars >= MAX_IMPORT_TOTAL) break;
-
-    const dependency = readText(item.file);
-
-    if (!dependency.ok) {
-      sections.push(
-        `RELATED FILE NOT READ: ${relative(item.file)} (${dependency.message})`
-      );
-      continue;
-    }
-
-    const allowance = Math.min(
-      MAX_IMPORT_CHARS,
-      MAX_IMPORT_TOTAL - dependencyChars
-    );
-
-    const excerpt = dependencyExcerpt(
-      dependency.text,
-      allowance
-    );
-
-    const block = `RELATED DEPENDENCY: ${relative(item.file)}\n${excerpt}`;
-
-    if (dependencyChars + block.length <= MAX_IMPORT_TOTAL) {
-      sections.push(block);
-      dependencyChars += block.length;
-    }
-  }
-
-  let context = sections.join('\n\n');
-
-  if (context.length > MAX_CONTEXT_CHARS) {
-    context = sections
-      .slice(0, imports.length ? 3 : 2)
-      .join('\n\n');
-
-    context += '\n\nDEPENDENCY BODIES OMITTED: the complete target file used the available context budget. Do not infer helper behavior from import names.';
-  }
-
-  return {
-    ok: true,
-    mode: 'exact-file',
-    complete,
-    requestedPath: relative(file),
-    context,
-  };
 }
 
 module.exports = {
-  getExactVanessaFileContext,
-  extractPath,
+  getExactVanessaFileContext
 };
